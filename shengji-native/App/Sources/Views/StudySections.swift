@@ -27,7 +27,16 @@ struct StudyPlanButton: View {
             requested = nil
             choosing = true
         } label: {
-            LabeledContent("下课后处理", value: selected.controlTitle)
+            // 和其他设置行一样在右边带 “›”（这一行弹出选择页，不是 NavigationLink，箭头要自己画）
+            LabeledContent("下课后处理") {
+                HStack(spacing: 6) {
+                    Text(selected.controlTitle)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .tertiaryLabel))
+                        .accessibilityHidden(true)
+                }
+            }
         }
         .tint(.primary)
         .disabled(controller.isInClass)
@@ -56,11 +65,12 @@ struct StudyPlanButton: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         VStack(alignment: .leading, spacing: 2) {
+                                            // 按钮里的 .primary 会解析成强调色（蓝），选项文字用固定的系统文字颜色
                                             Text(mode.title)
-                                                .foregroundStyle(.primary)
+                                                .foregroundStyle(Color.primary)
                                             Text(mode.detail)
                                                 .font(.footnote)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(Color.secondary)
                                         }
                                         Spacer(minLength: 8)
                                         if mode == selected {
