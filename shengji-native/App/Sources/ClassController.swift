@@ -1690,7 +1690,7 @@ final class ClassController: ObservableObject {
     /// 找不到旧说法：提纲按发出的说法写了，对照换成它，现在的说法不同（回包前又改回、改成别的）就重建一条。
     /// 返回提纲现在采用的说法（key → (时间, 正文)）
     @discardableResult
-    static func settleOutlineFixes(_ sent: [OutlineFix], outline: String, now: [String: String],
+    nonisolated static func settleOutlineFixes(_ sent: [OutlineFix], outline: String, now: [String: String],
                                    fixes: inout [String: OutlineFix]) -> [String: (atMs: Int64, text: String)] {
         var adopted: [String: (atMs: Int64, text: String)] = [:]
         for f in sent {
