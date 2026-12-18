@@ -3654,7 +3654,7 @@ final class ClassController: ObservableObject {
     /// 发出后又被修订的句子使整份结果作废。每批成功就写盘（剩余正文和未完成标记一起），中途退出不丢进度；
     /// 补不完、失败就留着待整理并标“部分未整理”。只改本机这节课的提纲；期间提纲被别处改过就放弃
     private func runFinalOutline(_ job: FinalOutlineJob, onDisk: SessionOutline?) {
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
             var outline = job.old
             var pending = job.pending
@@ -3662,7 +3662,8 @@ final class ClassController: ObservableObject {
             var disk = onDisk
             var fixes = job.fixes
             func dropSent(_ sent: [OutlineFix]) { fixes.removeAll { sent.contains($0) } }
-            func persist(done: Bool) -> Bool {
+            // 新版编译器不把闭包里的局部函数当成主线程隔离：显式标上（存盘、刷新列表都要在主线程）
+            @MainActor func persist(done: Bool) -> Bool {
                 let next = Self.finalOutlineSnapshot(outline: outline, pending: pending, done: done, gapped: job.gapped,
                                                      fixes: fixes)
                 guard next != disk else { return true }
