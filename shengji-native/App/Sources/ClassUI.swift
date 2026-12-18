@@ -1,0 +1,217 @@
+import SJCore
+import SwiftUI
+
+// 只属于界面的状态和偏好。录音、提问、点名这些仍然在 ClassController 里。
+
+@MainActor
+final class ClassUI: ObservableObject {
+    // MARK: 偏好（即时生效）
+
+    /// 录音期间整个 App 用深色
+    @Published var darkWhileRecording: Bool {
+        didSet { defaults.set(darkWhileRecording, forKey: Keys.dark) }
+    }
+
+    // MARK: 上课页
+
+    /// 全屏上课页是否展开；收起后只剩标签栏上方的附属条
+    @Published var showClass = false
+    /// 还没看的本节点名答案（含没拿到答案）。附属条和底栏据此显示「看答案」；
+    /// 存下整份，被「刚讲了啥」等新答案顶掉后仍能打开
+    @Published var unseenRollcall: ClassController.ActiveSheet?
+    var answerUnseen: Bool { unseenRollcall != nil }
+    /// 已经看过（或已标记看过）的点名答案，按出题时间认。换回旧答案时不再算新答案
+    var seenAnswerAt: Date?
+    /// 「延长 10 分钟」后新的下课时间
+    @Published var extendedEnd: Date?
+    /// 用户已确认过的点名次数；controller.nameHits 比它大就显示点名提醒
+    @Published var acknowledgedNameHits = 0
+    /// App 是否在前台。由 RootTabView 跟着 scenePhase 更新，给每秒的 tick 用
+    var appActive = true
+    /// 下课倒计时的截止时刻；nil 表示没在倒计时
+    @Published private(set) var endDeadline: Date?
+
+    /// 本次下课时间的推迟期已过（或倒数已开始）
+    private(set) var holdExpired = false
+    private var notifiedEnd: Date?
+
+    private let defaults = UserDefaults.standard
+
+    private enum Keys {
+        static let dark = "ui.darkWhileRecording"
+    }
+
+    static let endNotificationID = "class-end"
+
+    init() {
+        darkWhileRecording = defaults.object(forKey: Keys.dark) as? Bool ?? true
+    }
+
+    // MARK: 点名提醒
+
+    func hasPendingRollcall(_ controller: ClassController) -> Bool {
+        controller.nameHits > acknowledgedNameHits
+    }
+
+    func acknowledgeRollcall(_ controller: ClassController) {
+        acknowledgedNameHits = controller.nameHits
+    }
+
+    // MARK: 下课提示
+
+    /// 这节课按课表几点下课；延长过就用延长后的时间。不是课表里的课返回 nil。
+    func classEnd(for controller: ClassController) -> Date? {
+        if let extendedEnd { return extendedEnd }
+        // 同一门课一天可能有两节：只认开始录音时正在上、或 30 分钟内开始的那一节，
+        // 免得下午录音时拿上午那节的下课时间，一开录就被自动下课
+        guard let session = controller.session,
+              let occ = controller.todayOccurrences.first(where: {
+                  courseKey($0.summary) == courseKey(session.title)
+                      && $0.end > session.startedAt
+                      && $0.start <= session.startedAt.addingTimeInterval(30 * 60)
+              })
+        else { return nil }
+        return occ.end
+    }
+
+    /// 到下课时间后先倒数 60 秒，再停止并保存。
+    static let endGrace: TimeInterval = 60
+    /// 答案、相机、设置开着或点名未确认时，倒计时最多推迟这么久，免得一直不停
+    static let maxHold: TimeInterval = 5 * 60
+
+    /// 倒计时还剩几秒；nil 表示没在倒计时
+    func endRemaining(now: Date = Date()) -> Int? {
+        endDeadline.map { max(0, Int($0.timeIntervalSince(now).rounded(.up))) }
+    }
+
+    /// 延长 10 分钟，返回新的下课时间
+    @discardableResult
+    func extendClass(_ controller: ClassController, minutes: Int = 10) -> Date {
+        let base = max(classEnd(for: controller) ?? Date(), Date())
+        let end = base.addingTimeInterval(TimeInterval(minutes * 60))
+        extendedEnd = end
+        clearCountdown()
+        return end
+    }
+
+    /// 照片保护：从按下快门到照片存进本节为止，不停录、不关相机；超过这么久仍没存完就不再等
+    static let photoGuard: TimeInterval = 15
+    /// 按下快门的时刻；nil 表示没有正在拍或正在存的照片
+    @Published private(set) var photoBusySince: Date?
+
+    func beginPhoto() { photoBusySince = Date() }
+    func endPhoto() { if photoBusySince != nil { photoBusySince = nil } }
+
+    /// 下课阶段，给上课页以外的地方（相机）显示用
+    enum EndPhase: Equatable {
+        case none
+        /// 已到下课时间，还在推迟期；最晚 latest 开始倒数
+        case holding(end: Date, latest: Date)
+        case countdown(end: Date, remain: Int)
+        /// 倒数已到，等照片存好再停录
+        case waitingPhoto(end: Date)
+    }
+
+    func endPhase(_ controller: ClassController, now: Date = Date()) -> EndPhase {
+        guard controller.isInClass, !controller.isPaused,
+              let end = classEnd(for: controller), now >= end else { return .none }
+        guard let remain = endRemaining(now: now) else {
+            return .holding(end: end, latest: end.addingTimeInterval(Self.maxHold))
+        }
+        if remain == 0, photoBusySince != nil { return .waitingPhoto(end: end) }
+        return .countdown(end: end, remain: remain)
+    }
+
+    /// 每秒调用一次（RootTabView 里的循环）；相机开关、快门、照片存好时也立即调用。
+    /// - active: App 在前台
+    /// - covered: 答案、设置开着，挡住了倒计时横幅
+    /// - cameraOpen: 相机开着（相机里有自己的倒计时横幅，不用关）
+    /// - rollcallPending: 有没确认的点名
+    /// 到下课时间后，这些情况最多推迟到「下课时间 + maxHold」，反复开关不会重新计时；
+    /// 倒数一旦开始就不再推迟，开关相机也不重给 60 秒
+    func tick(_ controller: ClassController, active: Bool, covered: Bool, cameraOpen: Bool,
+              rollcallPending: Bool, now: Date = Date()) {
+        guard controller.isInClass, !controller.isPaused,
+              let end = classEnd(for: controller), now >= end else {
+            setDeadline(nil)
+            holdExpired = false
+            return
+        }
+        guard active else {
+            // 后台、锁屏：不停录音，只提醒一次；回到前台后重新给完整的 60 秒
+            setDeadline(nil)
+            if notifiedEnd != end {
+                notifiedEnd = end
+                TestNotifier.notify(
+                    identifier: Self.endNotificationID,
+                    title: "到下课时间了",
+                    body: "《\(controller.displayTitle)》仍在录音，打开声记可延长或停止",
+                    userInfo: ["kind": "class_end"]
+                )
+            }
+            return
+        }
+        if endDeadline == nil, !holdExpired {
+            let held = covered || cameraOpen || rollcallPending
+            if held, now < end.addingTimeInterval(Self.maxHold) { return }
+            holdExpired = true
+        }
+        // 开始倒数前必须让人看得到：答案、设置还开着就先关掉，露出倒计时横幅。相机不关，横幅在相机里
+        if endDeadline == nil, covered, !cameraOpen {
+            controller.modal = nil
+        }
+        let deadline = endDeadline ?? now.addingTimeInterval(Self.endGrace)
+        setDeadline(deadline)
+        guard now >= deadline else { return }
+        // 正在拍或正在存照片：等存好再停录，最多等 photoGuard
+        var photoTimedOut = false
+        if let since = photoBusySince {
+            if now.timeIntervalSince(since) < Self.photoGuard { return }
+            photoTimedOut = true
+        }
+        controller.endClass()
+        if photoTimedOut {
+            controller.showToast("照片没能及时保存，录音已停止")
+        } else if cameraOpen {
+            let saved = controller.toastMessage
+            controller.showToast(saved.isEmpty ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止。\(saved)")
+        }
+        reset()
+    }
+
+    /// 只在值变化时赋值：每秒的 tick 不应让整个界面每秒重绘
+    private func setDeadline(_ value: Date?) {
+        if endDeadline != value { endDeadline = value }
+    }
+
+    private func clearCountdown() {
+        setDeadline(nil)
+        holdExpired = false
+        notifiedEnd = nil
+        TestNotifier.withdraw(identifier: Self.endNotificationID)
+    }
+
+    /// 打开本节点名的答案；已被新答案顶掉时换回没看的那份
+    func openRollcallAnswer(_ controller: ClassController) {
+        controller.openRollcallAnswer(saved: unseenRollcall)
+    }
+
+    /// 点名答案的状态：没看的那份被顶掉时，按存下的那份算
+    func rollcallState(_ controller: ClassController) -> RollcallAnswerState {
+        if let saved = unseenRollcall,
+           !(controller.activeSheet?.isNameCall == true && controller.activeSheet?.isHistory == false) {
+            return saved.isError ? .failed : .ready
+        }
+        return controller.rollcallAnswerState
+    }
+
+    func reset() {
+        showClass = false
+        unseenRollcall = nil
+        seenAnswerAt = nil
+        extendedEnd = nil
+        acknowledgedNameHits = 0
+        photoBusySince = nil
+        clearCountdown()
+    }
+}

@@ -1,0 +1,51 @@
+# 用 XcodeGen 生成工程：CI 里 `xcodegen generate`，不手改 .pbxproj。
+# 源文件与本地化资源按目录自动扫描：App/Sources 下新增 .swift 不用改这里。
+name: ShengjiVerify
+options:
+  deploymentTarget:
+    iOS: "27.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+packages:
+  SJCore:
+    path: Packages/SJCore
+targets:
+  ShengjiVerify:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+        buildPhase: resources
+    dependencies:
+      - package: SJCore
+    info:
+      path: App/Info.plist          # 由 XcodeGen 按下面的内容生成，不进仓库
+      properties:
+        CFBundleDisplayName: ShengjiKetang
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations: [zh-Hans, en]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: 上课时收音，转成字幕。
+        NSCameraUsageDescription: 拍黑板或投影屏幕。
+        NSPhotoLibraryAddUsageDescription: 把拍到的黑板照片存进相册。
+        NSPhotoLibraryUsageDescription: 把拍到的黑板照片存进相册。
+    # 不设 entitlements：免费自签先保证能装上（时效性通知权限由 CI 开关单独临时签名验证）
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.shengji.verify
+        PRODUCT_NAME: ShengjiVerify
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: "7"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+    scheme: {}

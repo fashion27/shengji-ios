@@ -1,0 +1,240 @@
+{
+  "version": 1,
+  "cleanIcsTitle": [
+    { "in": "课程甲 (25样例 1班)", "out": "课程甲" },
+    { "in": "课程乙（2025级样例2班/1-16周）", "out": "课程乙" },
+    { "in": "课程丙 [单周 第3-4节]", "out": "课程丙" },
+    { "in": "课程丁 【CS101 2025级】", "out": "课程丁" },
+    { "in": "课程戊 (H5)", "out": "课程戊 (H5)" },
+    { "in": "课程己 (3D)", "out": "课程己 (3D)" },
+    { "in": "课程庚 (AE+PR)", "out": "课程庚 (AE+PR)" },
+    { "in": "课程辛（上）", "out": "课程辛（上）" },
+    { "in": "课程壬 (20世纪通史)", "out": "课程壬 (20世纪通史)" },
+    { "in": "(25样例 1班)", "out": "(25样例 1班)" },
+    { "in": "  课程丁 —  ", "out": "课程丁" }
+  ],
+  "courseKey": [
+    { "in": "课程甲 (25样例 1班)", "out": "课程甲" },
+    { "in": "  Interactive  Design (H5)  ", "out": "interactivedesign(h5)" },
+    { "in": "课程乙（1-16周）", "out": "课程乙" }
+  ],
+  "matchDeskCourses": [
+    {
+      "local": ["课程甲 (25样例 1班)", "课程己 (3D)"],
+      "desk": ["课程甲", "课程己 (3D)", "课程丁"],
+      "out": {
+        "课程甲": "课程甲 (25样例 1班)",
+        "课程己 (3D)": "课程己 (3D)",
+        "课程丁": "课程丁"
+      }
+    }
+  ],
+  "slotsToday": [
+    {
+      "now": { "y": 2026, "m": 12, "d": 14, "h": 9, "min": 30 },
+      "slots": [
+        { "id": "a1", "weekday": 0, "start": "14:00", "end": "15:35", "title": "课程丁" },
+        { "id": "a2", "weekday": 0, "start": "08:00", "end": "09:35", "title": "课程甲", "dates": ["2026-12-14", "2026-12-21"] },
+        { "id": "a3", "weekday": 0, "start": "10:00", "end": "11:35", "title": "不在这周", "dates": ["2026-12-21"] },
+        { "id": "a4", "weekday": 1, "start": "08:00", "end": "09:35", "title": "周二课" },
+        { "id": "a5", "weekday": 0, "start": "12:00", "end": "11:00", "title": "时间倒挂" }
+      ],
+      "out": [
+        { "summary": "课程甲", "startMin": 480, "endMin": 575 },
+        { "summary": "课程丁", "startMin": 840, "endMin": 935 }
+      ]
+    }
+  ],
+  "noteJoin": [
+    { "hand": "手写重点\r\n第二行", "desk": "电脑整理", "max": 100, "out": "手写重点\n第二行\n\n电脑整理" },
+    { "hand": "", "desk": "  电脑整理\r\n第二行  ", "max": 100, "out": "电脑整理\n第二行" },
+    { "hand": "手写内容", "desk": "", "max": 100, "out": "手写内容" },
+    { "hand": "123456", "desk": "abcdefgh", "max": 12, "out": "123456\n\nabcd" },
+    { "hand": "1234567890", "desk": "abcd", "max": 8, "out": "12345678" }
+  ],
+  "parseAnswer": [
+    {
+      "in": "问题：什么是关键帧？\n关键词：起止姿态、插值、节奏\n回答：关键帧就是决定动作起止的核心画面。\n中间帧由补间生成，控制快慢节奏。\n依据：课上讲过",
+      "out": {
+        "question": "什么是关键帧？",
+        "keywords": ["起止姿态", "插值", "节奏"],
+        "answer": "关键帧就是决定动作起止的核心画面。\n中间帧由补间生成，控制快慢节奏。",
+        "basis": "课上讲过"
+      }
+    },
+    {
+      "in": "问题: 为什么需要预备动作\n关键词: 蓄力, 对比 / 引导\n回答: 先往反方向蓄力让观众看清。\n依",
+      "out": {
+        "question": "为什么需要预备动作",
+        "keywords": ["蓄力", "对比", "引导"],
+        "answer": "先往反方向蓄力让观众看清。",
+        "basis": ""
+      }
+    },
+    {
+      "in": "问题：测试结尾换行\n回答：第一行\n关键\n",
+      "out": {
+        "question": "测试结尾换行",
+        "keywords": [],
+        "answer": "第一行\n关键",
+        "basis": ""
+      }
+    }
+  ],
+  "parseRecap": [
+    {
+      "in": "在讲：曲线编辑器调缓入缓出\n要点：选中关键帧按 F9 转缓动\n要点2：拉手柄改速度曲线斜率\n要点3: 避免匀速呆板",
+      "out": {
+        "now": "曲线编辑器调缓入缓出",
+        "points": ["选中关键帧按 F9 转缓动", "拉手柄改速度曲线斜率", "避免匀速呆板"]
+      }
+    },
+    {
+      "in": "在讲: 节奏控制\n要点：\n要点：重音落在动作顶点",
+      "out": {
+        "now": "节奏控制",
+        "points": ["重音落在动作顶点"]
+      }
+    }
+  ],
+  "parseGate": [
+    { "in": "是", "out": "yes" },
+    { "in": "  “是。” ", "out": "yes" },
+    { "in": "否", "out": "no" },
+    { "in": "不是在叫这名学生", "out": "no" },
+    { "in": "不确定", "out": "unsure" },
+    { "in": "【不确定】", "out": "unsure" },
+    { "in": "看上下文不太清楚", "out": "unsure" },
+    { "in": "", "out": "unsure" }
+  ],
+  "splitLead": [
+    { "in": "先做预备动作让观众看清。后面再接爆发和缓冲。", "lead": "先做预备动作让观众看清。", "rest": "后面再接爆发和缓冲。" },
+    { "in": "这个结构叫「三幕式」！具体分成铺垫、冲突和收尾。", "lead": "这个结构叫「三幕式」！", "rest": "具体分成铺垫、冲突和收尾。" },
+    { "in": "这是核心原则吗？是的，需要重点记。", "lead": "这是核心原则吗？", "rest": "是的，需要重点记。" },
+    { "in": "老师说过「动作要有重量感。」接着举了抛球的例子。", "lead": "老师说过「动作要有重量感。」", "rest": "接着举了抛球的例子。" },
+    { "in": "第一行\n第二句结束。第三句补充。", "lead": "第一行第二句结束。", "rest": "第三句补充。" },
+    { "in": "没有句末标点的整段回答", "lead": "没有句末标点的整段回答", "rest": "" },
+    { "in": "   ", "lead": "", "rest": "" }
+  ],
+  "parseOutline": [
+    {
+      "in": "- 0-5｜课程引入｜说明本节目标；回顾作业\n2. 【片段】5-12|样片赏析|观察镜头切换;分析节奏",
+      "out": {
+        "text": "0-5｜课程引入｜说明本节目标；回顾作业\n【片段】5-12｜样片赏析｜观察镜头切换；分析节奏",
+        "items": [
+          { "a": 0, "b": 5, "topic": "课程引入", "points": ["说明本节目标", "回顾作业"], "movie": false },
+          { "a": 5, "b": 12, "topic": "样片赏析", "points": ["观察镜头切换", "分析节奏"], "movie": true }
+        ]
+      }
+    },
+    {
+      "in": "随便说一段不符合格式的话",
+      "out": null
+    }
+  ],
+  "outlineFeed": [
+    {
+      "t0": 1700000000000,
+      "upto": 1,
+      "maxChars": 200,
+      "sentences": [
+        { "seq": 1, "at": 1700000060000, "fin": true, "movie": false, "text": "旧句子" },
+        { "seq": 2, "at": 1700000120000, "fin": false, "movie": false, "text": "未定稿" },
+        { "seq": 3, "at": 1700000180000, "fin": true, "movie": false, "text": "  第三分钟讲解  " },
+        { "seq": 4, "at": 1700000300000, "fin": true, "movie": true, "text": "放片台词" }
+      ],
+      "out": {
+        "text": "[3] 第三分钟讲解\n【片段】[5] 放片台词",
+        "upto": 4,
+        "n": 2,
+        "movie": true
+      }
+    },
+    {
+      "t0": 1700000000000,
+      "upto": 0,
+      "maxChars": 22,
+      "sentences": [
+        { "seq": 1, "at": 1700000000000, "fin": true, "movie": false, "text": "一二三四五六七八九十" },
+        { "seq": 2, "at": 1700000060000, "fin": true, "movie": false, "text": "第二条比较短" }
+      ],
+      "out": {
+        "text": "[1] 第二条比较短",
+        "upto": 2,
+        "n": 2,
+        "movie": false
+      }
+    }
+  ],
+  "nameCue": [
+    { "in": "请张同学来回答一下", "out": true },
+    { "in": "你觉得这个镜头怎么样", "out": true },
+    { "in": "刚才提到的张同学在作业里写过", "out": false }
+  ],
+  "realMarks": [
+    {
+      "marks": [
+        { "kind": "answer", "question": "问题一" },
+        { "kind": "gate_no", "question": "" },
+        { "kind": "followup", "question": "追问一" },
+        { "kind": "recap", "question": "在讲：重点" }
+      ],
+      "outCount": 3
+    }
+  ],
+  "chainFrom": [
+    {
+      "marks": [
+        { "kind": "answer", "question": "主问题1", "answer": "主答1", "error": "" },
+        { "kind": "gate_no", "question": "", "answer": "", "error": "" },
+        { "kind": "followup", "question": "追问1", "answer": "追答1", "error": "" },
+        { "kind": "followup", "question": "坏追问", "answer": "", "error": "超时" },
+        { "kind": "followup", "question": "追问2", "answer": "追答2", "error": "" },
+        { "kind": "answer", "question": "主问题2", "answer": "主答2", "error": "" }
+      ],
+      "idx": 2,
+      "max": 3,
+      "out": [
+        { "q": "主问题1", "a": "主答1" },
+        { "q": "追问1", "a": "追答1" },
+        { "q": "追问2", "a": "追答2" }
+      ]
+    },
+    {
+      "marks": [
+        { "kind": "answer", "question": "主问题1", "answer": "主答1", "error": "" },
+        { "kind": "followup", "question": "追问1", "answer": "追答1", "error": "" },
+        { "kind": "followup", "question": "追问2", "answer": "追答2", "error": "" }
+      ],
+      "idx": 0,
+      "max": 1,
+      "out": [
+        { "q": "主问题1", "a": "主答1" },
+        { "q": "追问1", "a": "追答1" }
+      ]
+    },
+    {
+      "marks": [
+        { "kind": "answer", "question": "", "answer": "", "error": "网络断开" },
+        { "kind": "followup", "question": "追问1", "answer": "追答1", "error": "" }
+      ],
+      "idx": 1,
+      "max": 3,
+      "out": []
+    }
+  ],
+  "exportNames": [
+    {
+      "wall": { "y": 2026, "m": 12, "d": 11, "h": 8, "min": 5, "s": 9 },
+      "part": 0,
+      "audio": "课堂录音_20261211_080509_第1段.m4a",
+      "marks": "课堂标记_20261211_080509.json"
+    },
+    {
+      "wall": { "y": 2026, "m": 1, "d": 3, "h": 14, "min": 20, "s": 0 },
+      "part": 2,
+      "audio": "课堂录音_20260103_142000_第3段.m4a",
+      "marks": "课堂标记_20260103_142000.json"
+    }
+  ]
+}
