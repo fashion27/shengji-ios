@@ -8,6 +8,12 @@ import UIKit
 // 顶部内嵌播放器；「提纲」「完整字幕」「暂停段补录（仅有暂停时出现）」；课堂问答、课堂回顾、照片、云端交接。
 
 struct SessionDetailView: View {
+    /// 一条更正在课上的第几秒（按出题时刻减开课时刻）
+    static func fixElapsed(_ fix: OutlineFix, in session: ClassSession) -> Int {
+        let t0 = Int64((session.startedAt.timeIntervalSince1970 * 1000).rounded())
+        return max(0, Int((fix.atMs - t0) / 1000))
+    }
+
     @ObservedObject var controller: ClassController
     @ObservedObject var ui: ClassUI
     /// 进来时的那份；之后按课程 ID 取最新存档（课末补记写盘后页面跟着更新）
@@ -177,7 +183,12 @@ struct SessionDetailView: View {
                         items: outlineItems,
                         title: title,
                         partial: outlinePartial,
-                        unfixed: session.ended ? (session.outline?.fixes?.count ?? 0) : 0,
+                        fixes: session.ended ? (session.outline?.fixes ?? []) : [],
+                        fixMinute: { fix in Self.fixElapsed(fix, in: session) / 60 },
+                        fixOffset: { fix in
+                            playbackOffset(forElapsed: Self.fixElapsed(fix, in: session), in: session,
+                                           skipping: player.skippedFiles)
+                        },
                         offset: { playbackOffset(forElapsed: $0.a * 60, in: session, skipping: player.skippedFiles) }
                     ) { sec in player.seek(to: Double(sec)) }
                 case .transcript:
@@ -340,13 +351,16 @@ struct OutlineView: View {
     let title: String
     /// 下课补记没补完：有一段字幕还没整理进提纲
     var partial = false
-    /// 下课时还有几处老师改口或撤回的内容没改进提纲（课上不提示，下课还剩着才提示）
-    var unfixed = 0
+    /// 下课时还没改进提纲（或改了但没法确认）的老师改口、撤回（课上不提示，下课还剩着才列出）（五审 M15）
+    var fixes: [OutlineFix] = []
+    var fixMinute: (OutlineFix) -> Int = { _ in 0 }
+    var fixOffset: (OutlineFix) -> Int = { _ in 0 }
     /// 提纲条目在播放器里的位置（秒），已扣掉课间暂停
     let offset: (OutlineItem) -> Int
     let onSeek: (Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var showAllFixes = false
 
     var body: some View {
         List {
@@ -358,20 +372,68 @@ struct OutlineView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            if unfixed > 0 {
-                Label("有 \(unfixed) 处老师后来改口或撤回的内容没来得及改进提纲，以完整字幕为准",
+            if !fixes.isEmpty {
+                // 完整字幕只记每句第一次定稿的原话：改口和撤回在这里列明细（五审 M15）
+                Label("有 \(fixes.count) 处改口或撤回可能没改进提纲，以下面为准",
                       systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
+                Section("老师后来改口或撤回") {
+                    let sorted = fixes.sorted { ($0.atMs, $0.key) < ($1.atMs, $1.key) }
+                    ForEach(Array((showAllFixes ? sorted : Array(sorted.prefix(5))).enumerated()), id: \.offset) { _, fix in
+                        fixRow(fix)
+                    }
+                    if sorted.count > 5 && !showAllFixes {
+                        Button("展开全部 \(sorted.count) 条") { showAllFixes = true }
+                            .font(.subheadline)
+                    }
+                }
             }
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                row(item)
+            Section {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    row(item)
+                }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("提纲")
         .navigationSubtitle(title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func fixRow(_ fix: OutlineFix) -> some View {
+        let withdrawn = fix.new.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Button {
+            onSeek(fixOffset(fix))
+            dismiss()
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("第 \(fixMinute(fix)) 分钟 · \(withdrawn ? "撤回" : "改口")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(fix.sent == true ? "已发送，未确认" : "未改进提纲")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(fix.sent == true ? Color.secondary.opacity(0.2) : Color.orange.opacity(0.18),
+                                    in: .rect(cornerRadius: 6))
+                        .foregroundStyle(fix.sent == true ? Color.secondary : Color.orange)
+                    Spacer()
+                    Text("播放 ›").font(.caption).foregroundStyle(.tint)
+                }
+                Text(fix.old)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .strikethrough(true, color: .orange)
+                Text(withdrawn ? "这句已撤回" : "→ \(fix.new)")
+                    .font(.subheadline)
+                    .foregroundStyle(withdrawn ? .secondary : .primary)
+            }
+            .padding(.vertical, 2)
+        }
+        .tint(.primary)
+        .accessibilityLabel("第 \(fixMinute(fix)) 分钟，\(withdrawn ? "撤回" : "改口")：\(fix.old)\(withdrawn ? "，已撤回" : "，改为 \(fix.new)")")
     }
 
     private func row(_ item: OutlineItem) -> some View {

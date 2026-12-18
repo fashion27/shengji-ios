@@ -50,4 +50,14 @@ final class FifthReviewExtraTests: XCTestCase {
         XCTAssertNil(ledger.pending["a"])
         XCTAssertTrue(ledger.seen.contains(a))
     }
+
+    // 取舍 T01：新提纲里旧说法还原样在，不算改好；旧版存档没有 sent 字段也能读
+    func testFixStillInOutline() throws {
+        let f = OutlineFix(key: "k", atMs: 0, old: "摩擦系数是 0.2", new: "摩擦系数是 0.25")
+        XCTAssertTrue(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.2；倾角30度", fix: f))
+        XCTAssertFalse(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.25", fix: f))
+        XCTAssertFalse(outlineStillHasOld("对", fix: OutlineFix(key: "k", atMs: 0, old: "对", new: "")))
+        let old = try JSONDecoder().decode(OutlineFix.self, from: Data(#"{"key":"k","atMs":1,"old":"A","new":"B"}"#.utf8))
+        XCTAssertNil(old.sent)
+    }
 }

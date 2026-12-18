@@ -1674,9 +1674,19 @@ final class ClassController: ObservableObject {
 
     /// 提纲成功后：提纲现在按发出的说法（f.new）写了。之后对照的原文换成 f.new；
     /// 回包前老师又改回原样或改成别的（在途更正过期），按实际结果重建一条 f.new → 现在的说法（五审 M13）
-    private func commitOutlineFixes(_ sent: [OutlineFix]) {
+    /// 取舍 T01：新提纲里还能原样找到旧说法，不算改好：对照仍是旧说法，标“已发送，未确认”，之后照常顺带
+    private func commitOutlineFixes(_ sent: [OutlineFix], outline: String = "") {
         for f in sent {
             let now = outlineFixes[f.key]?.new ?? outlineMergedText[f.key]?.text ?? f.new
+            if outlineStillHasOld(outline, fix: f) {
+                if PreValidity.compact(now) == PreValidity.compact(f.old) {
+                    outlineFixes[f.key] = nil
+                } else {
+                    let same = PreValidity.compact(now) == PreValidity.compact(f.new)
+                    outlineFixes[f.key] = OutlineFix(key: f.key, atMs: f.atMs, old: f.old, new: now, sent: same ? true : nil)
+                }
+                continue
+            }
             outlineMergedText[f.key] = (f.atMs, f.new)
             if PreValidity.compact(now) == PreValidity.compact(f.new) {
                 outlineFixes[f.key] = nil
@@ -3743,7 +3753,15 @@ final class ClassController: ObservableObject {
             var latest = job.latestMergedAtMs
             var disk = onDisk
             var fixes = job.fixes
-            func dropSent(_ sent: [OutlineFix]) { fixes.removeAll { sent.contains($0) } }
+            // 补记成功后：新提纲里旧说法还原样在的标“已发送，未确认”，其余算改好（取舍 T01）
+            func settle(_ sent: [OutlineFix], _ text: String) {
+                for f in sent {
+                    guard let i = fixes.firstIndex(where: {
+                        $0.key == f.key && PreValidity.compact($0.new) == PreValidity.compact(f.new)
+                    }) else { continue }
+                    if outlineStillHasOld(text, fix: f) { fixes[i].sent = true } else { fixes.remove(at: i) }
+                }
+            }
             // 新版编译器不把闭包里的局部函数当成主线程隔离：显式标上（存盘、刷新列表都要在主线程）
             @MainActor func persist(done: Bool) -> Bool {
                 let next = Self.finalOutlineSnapshot(outline: outline, pending: pending, done: done, gapped: job.gapped,
@@ -3770,7 +3788,7 @@ final class ClassController: ObservableObject {
             if let flight = job.flight {
                 let out = await flight.fetch.value
                 if !out.isEmpty, let parsed = parseOutline(out), commit(flight.batch, parsed.text, against: job.finPending) {
-                    dropSent(flight.fixes)
+                    settle(flight.fixes, parsed.text)
                     guard persist(done: false) else { return }
                 }
             }
@@ -3790,7 +3808,7 @@ final class ClassController: ObservableObject {
                                            movie: batch.movie, focus: job.focus ? [:] : nil)
                 guard let out = await self.fetchOutline(body, url: job.url, pass: job.pass),
                       let parsed = parseOutline(out), commit(batch, parsed.text) else { break }
-                dropSent(sendFixes)
+                settle(sendFixes, parsed.text)
                 guard persist(done: false) else { return }
             }
             _ = persist(done: true)
@@ -3887,7 +3905,7 @@ final class ClassController: ObservableObject {
             let snap = (self.outlinePending, self.outlineMerged, self.outlineLatestMergedAtMs, self.outlinePartialOf)
             let fixSnap = (self.outlineFixes, self.outlineMergedText)
             let entries = self.commitOutline(batch)
-            self.commitOutlineFixes(fixes)
+            self.commitOutlineFixes(fixes, outline: parsed.text)
             let upto = max(old?.upto ?? 0, batch.lines.map(\.seq).max() ?? 0)
             let left = self.outlinePending.values.sorted { ($0.atMs, $0.seq) < ($1.atMs, $1.seq) }
             current.outline = SessionOutline(text: parsed.text, at: Date(), upto: upto, pending: left,

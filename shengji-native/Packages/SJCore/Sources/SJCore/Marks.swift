@@ -60,13 +60,32 @@ public struct OutlineFix: Codable, Equatable {
     public var atMs: Int64
     public var old: String
     public var new: String
+    /// 已经顺带发给模型、提纲也更新了，但新提纲里还能原样找到旧说法：没法确认改对了（取舍 T01）
+    public var sent: Bool?
 
-    public init(key: String, atMs: Int64, old: String, new: String) {
+    public init(key: String, atMs: Int64, old: String, new: String, sent: Bool? = nil) {
         self.key = key
         self.atMs = atMs
         self.old = old
         self.new = new
+        self.sent = sent
     }
+}
+
+/// 提纲回来后旧说法还能原样找到（去掉空白标点后，至少 4 个字）：这条更正不算改好（取舍 T01）
+public func outlineStillHasOld(_ outline: String, fix: OutlineFix) -> Bool {
+    let old = Array(PreValidity.compact(fix.old))
+    let text = Array(PreValidity.compact(outline))
+    guard old.count >= 4, text.count >= old.count else { return false }
+    // 数字要整段对上：“0.2”不算在“0.25”里找到，“100”不算在“1000”里
+    func digitish(_ c: Character) -> Bool { c.isNumber || c == "." }
+    for start in 0...(text.count - old.count) where Array(text[start..<start + old.count]) == old {
+        let end = start + old.count
+        if let last = old.last, last.isNumber, end < text.count, digitish(text[end]) { continue }
+        if let first = old.first, first.isNumber, start > 0, digitish(text[start - 1]) { continue }
+        return true
+    }
+    return false
 }
 
 /// 待并进提纲的一句定稿。key 是字幕身份（同一句修订时不变），seq 只用来推进 upto
