@@ -88,7 +88,8 @@ struct AnswerSheet: View {
                 }
                 if sheet.unfinished {
                     // 半截答案不能看起来像完整答案
-                    Label(sheet.interrupted ? "中断，未完成：后面没有了" : "没生成完：下课时停在这里，后面没有了",
+                    Label(sheet.interrupted ? "中断，未完成：后面没有了"
+                          : sheet.classEnded ? "没生成完：下课时停在这里，后面没有了" : "没生成完：已取消，后面没有了",
                           systemImage: "scissors")
                         .font(.footnote)
                         .foregroundStyle(AnswerPalette.amberText)

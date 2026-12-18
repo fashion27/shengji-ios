@@ -56,8 +56,28 @@ final class FifthReviewExtraTests: XCTestCase {
         let f = OutlineFix(key: "k", atMs: 0, old: "摩擦系数是 0.2", new: "摩擦系数是 0.25")
         XCTAssertTrue(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.2；倾角30度", fix: f))
         XCTAssertFalse(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.25", fix: f))
+        // 六审 02：行尾旧值后面接着下一行的分钟数、同一行分号后的数字，都还算找到
+        XCTAssertTrue(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.2\n15-20｜实验｜记录结果", fix: f))
+        XCTAssertTrue(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.2；15个样本", fix: f))
+        XCTAssertFalse(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.25\n15-20｜实验｜记录结果", fix: f))
         XCTAssertFalse(outlineStillHasOld("对", fix: OutlineFix(key: "k", atMs: 0, old: "对", new: "")))
         let old = try JSONDecoder().decode(OutlineFix.self, from: Data(#"{"key":"k","atMs":1,"old":"A","new":"B"}"#.utf8))
         XCTAssertNil(old.sent)
+    }
+
+    /// 六审 03：put(A)、del(A) 都被快照覆盖，之后流水有坏行：A 仍在 seen 里，补缺时不复活
+    func testCoveredPutStillSeen() throws {
+        func row(_ e: OutlineJournalEntry, _ seq: Int) throws -> String {
+            var e = e
+            e.seq = seq
+            return String(decoding: try JSONEncoder().encode(e), as: UTF8.self)
+        }
+        let a = OutlineLine(key: "a", seq: 1, atMs: 1000, text: "撤回的那句", movie: false)
+        let base = SessionOutline(text: "0-1｜T｜B", at: Date(), upto: 2, journalSeq: 3)
+        let rows = [try row(.put(a), 1), try row(.del("a"), 2), try row(.merged(["b"], latest: 2000), 4), "{\"v\":1,\"se"]
+        let ledger = try XCTUnwrap(OutlineLedger.replay(rows, base: base))
+        XCTAssertFalse(ledger.trusted)
+        XCTAssertNil(ledger.pending["a"])
+        XCTAssertTrue(ledger.seen.contains { $0.text == "撤回的那句" })
     }
 }

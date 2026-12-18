@@ -75,15 +75,21 @@ public struct OutlineFix: Codable, Equatable {
 /// 提纲回来后旧说法还能原样找到（去掉空白标点后，至少 4 个字）：这条更正不算改好（取舍 T01）
 public func outlineStillHasOld(_ outline: String, fix: OutlineFix) -> Bool {
     let old = Array(PreValidity.compact(fix.old))
-    let text = Array(PreValidity.compact(outline))
-    guard old.count >= 4, text.count >= old.count else { return false }
+    guard old.count >= 4 else { return false }
     // 数字要整段对上：“0.2”不算在“0.25”里找到，“100”不算在“1000”里
     func digitish(_ c: Character) -> Bool { c.isNumber || c == "." }
-    for start in 0...(text.count - old.count) where Array(text[start..<start + old.count]) == old {
-        let end = start + old.count
-        if let last = old.last, last.isNumber, end < text.count, digitish(text[end]) { continue }
-        if let first = old.first, first.isNumber, start > 0, digitish(text[start - 1]) { continue }
-        return true
+    // 六审 02：逐行找，主题、要点之间留一个分隔记号。整份去掉空白后，
+    // 行尾的“0.2”会和下一行的“15-20”连成“0.215”，被误当成旧说法已经没了
+    for row in outline.split(whereSeparator: \.isNewline) {
+        let marked = row.replacingOccurrences(of: #"[｜|；;]"#, with: "\u{1}", options: .regularExpression)
+        let text = Array(PreValidity.compact(marked))
+        guard text.count >= old.count else { continue }
+        for start in 0...(text.count - old.count) where Array(text[start..<start + old.count]) == old {
+            let end = start + old.count
+            if let last = old.last, last.isNumber, end < text.count, digitish(text[end]) { continue }
+            if let first = old.first, first.isNumber, start > 0, digitish(text[start - 1]) { continue }
+            return true
+        }
     }
     return false
 }
@@ -595,7 +601,12 @@ public struct OutlineLedger: Equatable {
             }
             any = true
             ledger.maxJournalSeq = max(ledger.maxJournalSeq, seq)
-            if seq <= ledger.journalSeq { continue }
+            if seq <= ledger.journalSeq {
+                // 六审 03：快照已覆盖的记录不再改状态，但出现过的句子仍记进 seen（流水只追加、不裁剪）：
+                // 快照前就撤回的句子，之后缺号按字幕文件补缺时也不能复活
+                if e.op == "put", let line = e.line { ledger.seen.append(line) }
+                continue
+            }
             let contiguous = ledger.trusted && seq == ledger.journalSeq + 1
             guard ledger.apply(e) else {
                 ledger.trusted = false

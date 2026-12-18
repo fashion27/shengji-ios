@@ -1639,7 +1639,8 @@ final class ClassController: ObservableObject {
         let old = outlineFixes[key]?.old ?? base.text
         if PreValidity.compact(text) == PreValidity.compact(old) {
             outlineFixes[key] = nil
-        } else {
+        } else if outlineFixes[key]?.new != text {
+            // 重复收到同样的定稿不重建（保留“已发送，未确认”）
             outlineFixes[key] = OutlineFix(key: key, atMs: base.atMs, old: old, new: text)
         }
     }
@@ -1647,15 +1648,16 @@ final class ClassController: ObservableObject {
     /// 这次提纲请求要顺带的更正（按时间逐条装入放得下的完整更正，合计不超过约 1500 字，给正文留出空间；
     /// 单条就放不下的不发，留到下课在提纲页提示）。实时和课末共用（五审 M14）
     private func outlineFixesToSend() -> [OutlineFix] {
-        Self.pickOutlineFixes(Array(outlineFixes.values))
+        let t0Ms = session.map { Int64(($0.startedAt.timeIntervalSince1970 * 1000).rounded()) } ?? 0
+        return Self.pickOutlineFixes(Array(outlineFixes.values), t0Ms: t0Ms)
     }
 
     static let outlineFixRoom = 1500
 
-    static func pickOutlineFixes(_ fixes: [OutlineFix], room: Int = outlineFixRoom) -> [OutlineFix] {
+    static func pickOutlineFixes(_ fixes: [OutlineFix], room: Int = outlineFixRoom, t0Ms: Int64 = 0) -> [OutlineFix] {
         var out: [OutlineFix] = []
         for f in fixes.sorted(by: { ($0.atMs, $0.key) < ($1.atMs, $1.key) }) {
-            if outlineFixText(out + [f], t0Ms: 0).unicodeScalars.count > room { continue }
+            if outlineFixText(out + [f], t0Ms: t0Ms).unicodeScalars.count > room { continue }
             out.append(f)
         }
         return out
@@ -1676,24 +1678,33 @@ final class ClassController: ObservableObject {
     /// 回包前老师又改回原样或改成别的（在途更正过期），按实际结果重建一条 f.new → 现在的说法（五审 M13）
     /// 取舍 T01：新提纲里还能原样找到旧说法，不算改好：对照仍是旧说法，标“已发送，未确认”，之后照常顺带
     private func commitOutlineFixes(_ sent: [OutlineFix], outline: String = "") {
+        var now: [String: String] = [:]
+        for f in sent { now[f.key] = outlineFixes[f.key]?.new ?? outlineMergedText[f.key]?.text ?? f.new }
+        for (key, text) in Self.settleOutlineFixes(sent, outline: outline, now: now, fixes: &outlineFixes) {
+            outlineMergedText[key] = text
+        }
+    }
+
+    /// 更正随提纲发出、提纲回来后结算（实时与课末共用，六审 01）。now：这句现在的说法（课末取下课时的快照）。
+    /// 新提纲里还能原样找到旧说法：对照仍是旧说法，现在的说法等于发出的标“已发送，未确认”，改回旧说法就删掉；
+    /// 找不到旧说法：提纲按发出的说法写了，对照换成它，现在的说法不同（回包前又改回、改成别的）就重建一条。
+    /// 返回提纲现在采用的说法（key → (时间, 正文)）
+    @discardableResult
+    static func settleOutlineFixes(_ sent: [OutlineFix], outline: String, now: [String: String],
+                                   fixes: inout [String: OutlineFix]) -> [String: (atMs: Int64, text: String)] {
+        var adopted: [String: (atMs: Int64, text: String)] = [:]
         for f in sent {
-            let now = outlineFixes[f.key]?.new ?? outlineMergedText[f.key]?.text ?? f.new
-            if outlineStillHasOld(outline, fix: f) {
-                if PreValidity.compact(now) == PreValidity.compact(f.old) {
-                    outlineFixes[f.key] = nil
-                } else {
-                    let same = PreValidity.compact(now) == PreValidity.compact(f.new)
-                    outlineFixes[f.key] = OutlineFix(key: f.key, atMs: f.atMs, old: f.old, new: now, sent: same ? true : nil)
-                }
-                continue
-            }
-            outlineMergedText[f.key] = (f.atMs, f.new)
-            if PreValidity.compact(now) == PreValidity.compact(f.new) {
-                outlineFixes[f.key] = nil
+            let cur = now[f.key] ?? fixes[f.key]?.new ?? f.new
+            let base = outlineStillHasOld(outline, fix: f) ? f.old : f.new
+            if base == f.new { adopted[f.key] = (f.atMs, f.new) }
+            if PreValidity.compact(cur) == PreValidity.compact(base) {
+                fixes[f.key] = nil
             } else {
-                outlineFixes[f.key] = OutlineFix(key: f.key, atMs: f.atMs, old: f.new, new: now)
+                let unconfirmed = base == f.old && PreValidity.compact(cur) == PreValidity.compact(f.new)
+                fixes[f.key] = OutlineFix(key: f.key, atMs: f.atMs, old: base, new: cur, sent: unconfirmed ? true : nil)
             }
         }
+        return adopted
     }
 
     /// 提纲确认成功：只把正文和发出时一样的记为已整理。返回要记的流水（提纲存盘后再写）
@@ -2244,6 +2255,8 @@ final class ClassController: ObservableObject {
         if wasAsking {
             activeSheet?.isStreaming = false
             activeSheet?.status = "已取消"
+            // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+            if activeSheet?.complete == false { activeSheet?.unfinished = true }
         }
     }
 
@@ -2403,6 +2416,8 @@ final class ClassController: ObservableObject {
                 guard self.isCurrent(token) else { return }
                 self.activeSheet?.isStreaming = false
                 self.activeSheet?.status = "已取消"
+                // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+                if self.activeSheet?.complete == false { self.activeSheet?.unfinished = true }
                 self.endAsk(token)
             } catch {
                 guard self.isCurrent(token) else { return }
@@ -2740,6 +2755,8 @@ final class ClassController: ObservableObject {
                 guard self.isCurrent(token) else { return }
                 self.activeSheet?.isStreaming = false
                 self.activeSheet?.status = "已取消"
+                // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+                if self.activeSheet?.complete == false { self.activeSheet?.unfinished = true }
                 self.endAsk(token)
             } catch {
                 slowTask.cancel()
@@ -2797,6 +2814,8 @@ final class ClassController: ObservableObject {
             if job.error == "abort" {
                 self.activeSheet?.isStreaming = false
                 self.activeSheet?.status = "已取消"
+                // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+                if self.activeSheet?.complete == false { self.activeSheet?.unfinished = true }
                 self.endAsk(token)
                 return
             }
@@ -2881,6 +2900,8 @@ final class ClassController: ObservableObject {
                 guard self.isCurrent(token) else { return }
                 self.activeSheet?.isStreaming = false
                 self.activeSheet?.status = "已取消"
+                // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+                if self.activeSheet?.complete == false { self.activeSheet?.unfinished = true }
                 self.endAsk(token)
             } catch {
                 slowTask.cancel()
@@ -2968,6 +2989,8 @@ final class ClassController: ObservableObject {
                 guard self.isCurrent(token) else { return }
                 self.activeSheet?.isStreaming = false
                 self.activeSheet?.status = "已取消"
+                // 六审 10：没收到结束事件就被取消，标未完成（点名提醒不能显示“已备好”）
+                if self.activeSheet?.complete == false { self.activeSheet?.unfinished = true }
                 self.endAsk(token)
             } catch {
                 slowTask.cancel()
@@ -3683,6 +3706,8 @@ final class ClassController: ObservableObject {
         let gapped: Bool
         /// 还没改进提纲的更正：补记请求顺带；补完还剩着就在提纲页总体提示
         let fixes: [OutlineFix]
+        /// 下课时这些句子现在的说法（更正、在途请求带的更正都算）：结算时按它重建（六审 01）
+        let fixNow: [String: String]
         let latestMergedAtMs: Int64?
         let t0Ms: Int64
         let focus: Bool
@@ -3713,11 +3738,16 @@ final class ClassController: ObservableObject {
         }
         // 短结论也补：按去掉前缀后的字数算，不受分钟数字位数影响
         let rest = outlineBatch(pending: Array(pending.values), t0Ms: t0Ms, newestFirst: false)
+        var fixNow: [String: String] = [:]
+        for key in Set(outlineFixes.keys).union((usable?.fixes ?? []).map(\.key)) {
+            if let text = outlineFixes[key]?.new ?? outlineMergedText[key]?.text { fixNow[key] = text }
+        }
         // 五审 M12：只剩更正（或要把存着的更正清掉）也要出 job，下课时同步更正集合；这时请求数为 0
         guard usable != nil || !pending.isEmpty || outlineFixList != nil || old?.fixes != nil else { return nil }
         return FinalOutlineJob(sessionId: s.id, subject: s.title, old: old, pending: pending, finPending: outlinePending,
                                canFetch: usable != nil || (allowNew && rest.content >= 1),
                                allowNew: allowNew, gapped: outlineGapped, fixes: outlineFixList ?? [],
+                               fixNow: fixNow,
                                latestMergedAtMs: outlineLatestMergedAtMs, t0Ms: t0Ms,
                                focus: textFocusEnabled, flight: usable, url: settings.url, pass: settings.pass)
     }
@@ -3752,20 +3782,16 @@ final class ClassController: ObservableObject {
             var pending = job.pending
             var latest = job.latestMergedAtMs
             var disk = onDisk
-            var fixes = job.fixes
-            // 补记成功后：新提纲里旧说法还原样在的标“已发送，未确认”，其余算改好（取舍 T01）
+            var fixMap = Dictionary(job.fixes.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+            func fixList() -> [OutlineFix] { fixMap.values.sorted { ($0.atMs, $0.key) < ($1.atMs, $1.key) } }
+            // 补记成功后按下课时的说法结算（和实时同一规则，取舍 T01、六审 01）
             func settle(_ sent: [OutlineFix], _ text: String) {
-                for f in sent {
-                    guard let i = fixes.firstIndex(where: {
-                        $0.key == f.key && PreValidity.compact($0.new) == PreValidity.compact(f.new)
-                    }) else { continue }
-                    if outlineStillHasOld(text, fix: f) { fixes[i].sent = true } else { fixes.remove(at: i) }
-                }
+                Self.settleOutlineFixes(sent, outline: text, now: job.fixNow, fixes: &fixMap)
             }
             // 新版编译器不把闭包里的局部函数当成主线程隔离：显式标上（存盘、刷新列表都要在主线程）
             @MainActor func persist(done: Bool) -> Bool {
                 let next = Self.finalOutlineSnapshot(outline: outline, pending: pending, done: done, gapped: job.gapped,
-                                                     fixes: fixes)
+                                                     fixes: fixList())
                 guard next != disk else { return true }
                 guard var saved = self.store.loadAll().first(where: { $0.id == job.sessionId }),
                       saved.ended, saved.outline == disk
@@ -3796,7 +3822,7 @@ final class ClassController: ObservableObject {
                 // 每批新发前再查网络：断了就停，剩下的留着待整理（在途那次的结果照常接收）（五审 S04）
                 if NetReach.shared.offline { break }
                 // 更正顺带在补记请求里（只剩更正、没有新字幕时不为它单独发）
-                let sendFixes = Self.pickOutlineFixes(fixes)
+                let sendFixes = Self.pickOutlineFixes(fixList(), t0Ms: job.t0Ms)
                 let fixText = outlineFixText(sendFixes, t0Ms: job.t0Ms)
                 let batch = outlineBatch(pending: Array(pending.values), t0Ms: job.t0Ms, newestFirst: false,
                                          latestMergedAtMs: latest,
