@@ -174,6 +174,20 @@ public func splitLead(_ answer: String) -> LeadSplit {
     return LeadSplit(lead: lead, rest: rest)
 }
 
+/// 流里的首句已经成句：后面已有下文，或以句末标点结尾（可带一个收尾引号）。
+/// 数字后的“.”可能是小数点（“系数是2.” 后面还有“4。”），要等下一个字或成功结束。
+/// 前台播报、锁屏通知、首句计时共用（五审 S03）
+public func leadSentenceComplete(_ split: LeadSplit) -> Bool {
+    guard !split.lead.isEmpty else { return false }
+    if !split.rest.isEmpty { return true }
+    var chars = Array(split.lead)
+    if let last = chars.last, "”\"」』）)".contains(last) { chars.removeLast() }
+    guard let last = chars.last else { return false }
+    if "。！？!?".contains(last) { return true }
+    if last == "." { return chars.count >= 2 && !chars[chars.count - 2].isNumber }
+    return false
+}
+
 /// 与网页 parseRecap 逐字一致。
 public func parseRecap(_ text: String) -> ParsedRecap {
     var result = ParsedRecap()
@@ -412,13 +426,15 @@ public func outlineBatch(
         if taken.isEmpty {
             // 第一句就放不下：按标量切出能放下的开头
             var room = budget - scalarCount(prefix(s))
-            // 不让切剩的部分只落下一个有意义的字：往前多留一点给下一片
+            // 不让切剩的部分只落下一个有意义的字：往前多留一点给下一片。
+            // 五审 S05：能放下 20 个字才切；为了不剩单字，切点可以再往前挪到 10
             let scalars = Array(body(s).unicodeScalars)
             func restMeaningful(_ n: Int) -> Int {
                 outlineMeaningful(String(String.UnicodeScalarView(scalars[min(n, scalars.count)...])))
             }
-            while room > 20, room < scalars.count, restMeaningful(room) == 1 { room -= 1 }
-            if room >= 20 {
+            let fits = room >= 20
+            while room > 10, room < scalars.count, restMeaningful(room) == 1 { room -= 1 }
+            if fits, room >= 10, room >= scalars.count || restMeaningful(room) != 1 {
                 taken.append(s)
                 parts[s.key] = room
                 total = budget
@@ -473,9 +489,13 @@ public func outlineCommit(pending: inout [String: OutlineLine], sent: OutlineBat
 /// sentText 是这次发出时的待整理正文（原文 [prev, 末尾) 这段，开头可能有空白），n 是分批时 trim 后实际发出的标量数。
 /// 分批前 trim 掉的开头空白也算已消耗。返回新的已消耗数；原文对不上（改写过）返回 nil
 public func outlinePartialAdvance(full: String, prev: Int, sentText: String, n: Int) -> Int? {
-    let scalars = sentText.unicodeScalars
-    guard full.unicodeScalars.count == prev + scalars.count else { return nil }
+    let scalars = Array(sentText.unicodeScalars)
+    let all = Array(full.unicodeScalars)
+    // 五审 S05：不只比长度，后半段要逐字对上；n 要落在发出的正文里
+    guard prev >= 0, all.count == prev + scalars.count, Array(all[prev...]) == scalars else { return nil }
     let skipped = scalars.prefix { $0.properties.isWhitespace }.count
+    let body = sentText.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
+    guard n >= 1, n <= body else { return nil }
     return prev + skipped + n
 }
 

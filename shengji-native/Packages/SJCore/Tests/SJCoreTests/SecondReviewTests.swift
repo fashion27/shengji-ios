@@ -134,19 +134,25 @@ final class ThirdReviewTests: XCTestCase {
         let first = try XCTUnwrap(OutlineLedger.replay(JournalFile.lines(at: url)))
         XCTAssertEqual(Set(first.pending.keys), ["a"])
         XCTAssertEqual(first.journalSeq, 1)
-        // 重启后接着编号追加 B，再次重启：B 不被坏尾吞掉
-        let b = entry(.put(line("b", 2, 2, "第二句")), 2)
+        // 五审 M10：残行在快照之外，丢了什么说不清，标不可信；它的号 2 不再复用
+        XCTAssertFalse(first.trusted)
+        XCTAssertEqual(first.maxJournalSeq, 2)
+        // 控制器恢复后把当前状态写成覆盖到 2 的快照，接着从 3 编号追加 B；再次重启：B 不被坏尾吞掉，残行已被快照覆盖
+        let snap = SessionOutline(text: "", at: Date(), upto: 0, pending: Array(first.pending.values),
+                                  journalSeq: first.maxJournalSeq)
+        let b = entry(.put(line("b", 2, 2, "第二句")), 3)
         try JournalFile.append(Data((b + "\n").utf8), to: url)
-        let second = try XCTUnwrap(OutlineLedger.replay(JournalFile.lines(at: url)))
+        let second = try XCTUnwrap(OutlineLedger.replay(JournalFile.lines(at: url), base: snap))
         XCTAssertEqual(Set(second.pending.keys), ["a", "b"])
         XCTAssertTrue(second.trusted)
         // 完整但缺换行的末行也能读，之后追加照样独立起行
-        let c = entry(.del("a"), 3)
+        let c = entry(.del("a"), 4)
         try JournalFile.append(Data(c.utf8), to: url)
-        let d = entry(.put(line("d", 3, 3, "第三句")), 4)
+        let d = entry(.put(line("d", 3, 3, "第三句")), 5)
         try JournalFile.append(Data((d + "\n").utf8), to: url)
-        let third = try XCTUnwrap(OutlineLedger.replay(JournalFile.lines(at: url)))
+        let third = try XCTUnwrap(OutlineLedger.replay(JournalFile.lines(at: url), base: snap))
         XCTAssertEqual(Set(third.pending.keys), ["b", "d"])
+        XCTAssertTrue(third.trusted)
     }
 
     // R10/R11：从快照出发只重放之后的流水；缺号、未知版本停下并标不可信

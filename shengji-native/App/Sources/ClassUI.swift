@@ -53,8 +53,9 @@ final class ClassUI: ObservableObject {
         controller.nameHits > acknowledgedNameHits
     }
 
-    func acknowledgeRollcall(_ controller: ClassController) {
-        acknowledgedNameHits = controller.nameHits
+    /// upTo：只确认到第几次点名（作废的那次），后来的点名提醒照常显示（五审 M09）
+    func acknowledgeRollcall(_ controller: ClassController, upTo hit: Int? = nil) {
+        acknowledgedNameHits = hit.map { max(acknowledgedNameHits, min($0, controller.nameHits)) } ?? controller.nameHits
     }
 
     // MARK: 下课提示
@@ -220,7 +221,7 @@ final class ClassUI: ObservableObject {
         // 有待切换的点名新题时按新题显示，不让上一份没看的点名抢先
         if controller.pendingCallState == nil, let saved = unseenRollcall,
            !(controller.activeSheet?.isNameCall == true && controller.activeSheet?.isHistory == false) {
-            return saved.isError ? .failed : .ready
+            return saved.rollcallState
         }
         return controller.rollcallAnswerState
     }

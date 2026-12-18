@@ -1,0 +1,53 @@
+import XCTest
+@testable import SJCore
+
+/// 五审补充：成句判定、分片记账边界、流水坏行定位
+final class FifthReviewExtraTests: XCTestCase {
+    func testDecimalPointIsNotSentenceEnd() {
+        XCTAssertFalse(leadSentenceComplete(splitLead("系数是2.")))
+        XCTAssertTrue(leadSentenceComplete(splitLead("系数是2.4。")))
+        XCTAssertTrue(leadSentenceComplete(splitLead("It works.")))
+        XCTAssertFalse(leadSentenceComplete(splitLead("答案是「甲」")))
+        XCTAssertTrue(leadSentenceComplete(splitLead("答案是甲。」")))
+        XCTAssertTrue(leadSentenceComplete(splitLead("先说结论。再说原因")))
+    }
+
+    func testPartialAdvanceBounds() {
+        XCTAssertEqual(outlinePartialAdvance(full: "甲乙丙丁", prev: 2, sentText: "丙丁", n: 2), 4)
+        XCTAssertNil(outlinePartialAdvance(full: "甲乙丙丁", prev: 2, sentText: "丙丁", n: 0))
+        XCTAssertNil(outlinePartialAdvance(full: "甲乙丙丁", prev: -1, sentText: "甲乙丙丁甲", n: 1))
+    }
+
+    func testSmallBudgetDoesNotLeaveSingleChar() throws {
+        let body = String(repeating: "甲", count: 21)
+        let s = OutlineLine(key: "k", seq: 1, atMs: 0, text: body, movie: false)
+        let b = outlineBatch(pending: [s], t0Ms: 0, newestFirst: false, maxChars: 24)
+        let n = try XCTUnwrap(b.parts["k"])
+        XCTAssertNotEqual(outlineMeaningful(outlineRemainder(full: body, sent: n)), 1)
+    }
+
+    func testUnplacedBadRowCoveredByNextContiguousRow() throws {
+        let base = SessionOutline(text: "", at: Date(), upto: 0, journalSeq: 2)
+        var e = OutlineJournalEntry.del("x")
+        e.seq = 3
+        let row = String(decoding: try JSONEncoder().encode(e), as: UTF8.self)
+        // 读不出序号的残行后面紧跟 3：残行在快照（2）之内，不算缺口
+        let ok = try XCTUnwrap(OutlineLedger.replay(["{\"v\":1,\"op", row], base: base))
+        XCTAssertTrue(ok.trusted)
+        XCTAssertEqual(ok.journalSeq, 3)
+        // 残行在最后：说不清丢了什么
+        let bad = try XCTUnwrap(OutlineLedger.replay([row, "{\"v\":1,\"op"], base: base))
+        XCTAssertFalse(bad.trusted)
+    }
+
+    func testSeenKeepsWithdrawnLines() throws {
+        let a = OutlineLine(key: "a", seq: 1, atMs: 1000, text: "撤回的句子", movie: false)
+        var del = OutlineJournalEntry.del("a")
+        del.seq = 3
+        let base = SessionOutline(text: "", at: Date(), upto: 0, pending: [a], journalSeq: 1)
+        let ledger = try XCTUnwrap(OutlineLedger.replay([String(decoding: try JSONEncoder().encode(del), as: UTF8.self)],
+                                                        base: base))
+        XCTAssertNil(ledger.pending["a"])
+        XCTAssertTrue(ledger.seen.contains(a))
+    }
+}

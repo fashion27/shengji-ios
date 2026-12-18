@@ -49,11 +49,12 @@ struct AnswerSheet: View {
                         announced = latest.at
                         return
                     }
-                    let lead = splitLead(latest.answer.answer).lead
-                    // 只念两种：明确成功的，或正常流里已经成句的首句（保留低延迟）。
+                    let split = splitLead(latest.answer.answer)
+                    let lead = split.lead
+                    // 只念两种：明确成功的，或正常流里已经成句的首句（保留低延迟；数字后的点不算句末）。
                     // 被取消、中断、下课截断的半句不念
                     guard !lead.isEmpty, !latest.unfinished,
-                          latest.complete || (latest.isStreaming && lead.last.map({ "。！？!?.".contains($0) }) == true)
+                          latest.complete || (latest.isStreaming && leadSentenceComplete(split))
                     else { return }
                     announced = latest.at
                     StudyVoice.say(lead)

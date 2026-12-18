@@ -57,7 +57,7 @@ public struct PreValidity {
 
     /// 数字连同符号和完整单位，按出现顺序（30秒 与 30毫秒、800/600 对调都不一样）
     private static let numberWithUnit = try! NSRegularExpression(pattern:
-        #"[-+−]?[0-9]+(?:\.[0-9]+)?(?:[a-zA-Z%％‰]+|毫秒|秒|分钟|小时|毫米|厘米|千米|公里|公尺|公分|米|像素|帧|度|倍|年|月|日|号|个|次|元|块|页|层|行|列)?|[零〇一二两三四五六七八九十百千万]+(?:毫秒|秒|分钟|小时|毫米|厘米|千米|公里|公尺|公分|米|像素|帧|度|倍|年|月|日|号|个|次|元|块|页|层|行|列)|[零〇一二两三四五六七八九十百千万]{2,}"#)
+        #"[-+−]?[0-9]+(?:\.[0-9]+)?(?:[a-zA-Z%％‰]+|毫秒|秒|分钟|小时|毫米|厘米|千米|公里|公尺|公分|米|像素|帧|度|倍|年|月|日|号|个|次|元|块|页|层|行|列|千克|公斤|毫克|克|斤|吨|毫升|升|安|伏|瓦|焦|牛|帕|欧)?|[零〇一二两三四五六七八九十百千万]+(?:毫秒|秒|分钟|小时|毫米|厘米|千米|公里|公尺|公分|米|像素|帧|度|倍|年|月|日|号|个|次|元|块|页|层|行|列|千克|公斤|毫克|克|斤|吨|毫升|升|安|伏|瓦|焦|牛|帕|欧)|[零〇一二两三四五六七八九十百千万]{2,}"#)
     private static let opposites: [(String, String)] = [("增加", "减少"), ("升高", "降低"), ("加快", "减慢"), ("左边", "右边"),
         ("向左", "向右"), ("顺时针", "逆时针"), ("开启", "关闭"), ("打开", "关闭"), ("上升", "下降"), ("变大", "变小"), ("放大", "缩小")]
 
@@ -79,10 +79,10 @@ public struct PreValidity {
         // 或接着说出新的量（“镜头距主体”→“……三米时”、中文数词带单位也算）都算改了题
         if ordered(numberWithUnit, in: o) != ordered(numberWithUnit, in: n) { return true }
         if !all(digits, in: added).isEmpty || !all(negation, in: added).isEmpty { return true }
-        // 跨在新旧分界上的词也要看：“要关”→“要关闭”、“只”→“只从声音角度”
-        let carry = String(o.suffix(4))
-        let window = carry + added
-        let from = (carry as NSString).length
+        // 跨在新旧分界上的词也要看：“要关”→“要关闭”、“只”→“只从声音角度”。
+        // 五审 M06：在完整新文里找，只要匹配结束在原文之后就算（“分析这段只从背景音乐”→“……角度分析”，“只从”离分界很远）
+        let window = n
+        let from = (o as NSString).length
         func crosses(_ rx: NSRegularExpression) -> Bool {
             let s = window as NSString
             return rx.matches(in: window, range: NSRange(location: 0, length: s.length)).contains { $0.range.upperBound > from }
@@ -92,7 +92,7 @@ public struct PreValidity {
             [pair.0, pair.1].contains { word in
                 var r = window.startIndex..<window.endIndex
                 while let hit = window.range(of: word, range: r) {
-                    if window.distance(from: window.startIndex, to: hit.upperBound) > carry.count { return true }
+                    if window.distance(from: window.startIndex, to: hit.upperBound) > o.count { return true }
                     r = hit.upperBound..<window.endIndex
                 }
                 return false

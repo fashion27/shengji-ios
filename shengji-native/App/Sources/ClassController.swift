@@ -213,6 +213,10 @@ final class ClassController: ObservableObject {
     @Published var nameHits = 0
     /// 空键点名等新题超时作废的次数：界面据此撤掉点名提醒
     @Published private(set) var expiredCalls = 0
+    /// 最近作废的那次点名是第几次点名（nameHits 当时的值）：界面只确认到这一次，不顺手确认后来的点名（五审 M09）
+    private(set) var expiredCallHit = 0
+    /// 待切换点名是第几次点名
+    private var callWhileOpenHit = 0
     @Published var netState = "unknown"
     @Published var wsState = "idle"
     @Published var linkState: LiveClient.LinkState = .stopped
@@ -470,6 +474,8 @@ final class ClassController: ObservableObject {
     }
 
     init() {
+        // 尽早开始监视设备网络，下课时才有可靠的断网判断（五审 S04）
+        _ = NetReach.shared
         UIDevice.current.isBatteryMonitoringEnabled = true
         let (loaded, status) = RelaySettings.load()
         self.settings = loaded
@@ -1532,8 +1538,12 @@ final class ClassController: ObservableObject {
                 // 同样正文的不重复加），并一直标“部分未整理”
                 outlineGapped = true
                 let since = ledger.lastAtMs ?? 0
-                let known = Set(outlinePending.values.map { PreValidity.compact($0.text) })
-                for s in restored where s.atMs > since && !known.contains(PreValidity.compact(s.text)) {
+                // 五审 M11：不只看现在还待整理的正文。快照和流水里出现过的句子（含刚重放撤回、改写的）
+                // 同样正文或同一时刻（字幕文件按秒记，前后 3 秒内）的都不补，宁可少补（整节已标“部分未整理”）
+                let seen = ledger.seen + Array(outlinePending.values)
+                let known = Set(seen.map { PreValidity.compact($0.text) })
+                func sameMoment(_ s: TranscriptSentence) -> Bool { seen.contains { abs($0.atMs - s.atMs) <= 3000 } }
+                for s in restored where s.atMs > since && !known.contains(PreValidity.compact(s.text)) && !sameMoment(s) {
                     let key = "restored:\(s.seq)"
                     outlinePending[key] = OutlineLine(key: key, seq: s.seq, atMs: s.atMs, text: s.text, movie: s.movie)
                 }
@@ -1634,11 +1644,18 @@ final class ClassController: ObservableObject {
         }
     }
 
-    /// 这次提纲请求要顺带的更正（按时间，最多约 1500 字，剩下的下次再带）
+    /// 这次提纲请求要顺带的更正（按时间逐条装入放得下的完整更正，合计不超过约 1500 字，给正文留出空间；
+    /// 单条就放不下的不发，留到下课在提纲页提示）。实时和课末共用（五审 M14）
     private func outlineFixesToSend() -> [OutlineFix] {
+        Self.pickOutlineFixes(Array(outlineFixes.values))
+    }
+
+    static let outlineFixRoom = 1500
+
+    static func pickOutlineFixes(_ fixes: [OutlineFix], room: Int = outlineFixRoom) -> [OutlineFix] {
         var out: [OutlineFix] = []
-        for f in outlineFixes.values.sorted(by: { ($0.atMs, $0.key) < ($1.atMs, $1.key) }) {
-            if !out.isEmpty, outlineFixText(out + [f], t0Ms: 0).unicodeScalars.count > 1500 { break }
+        for f in fixes.sorted(by: { ($0.atMs, $0.key) < ($1.atMs, $1.key) }) {
+            if outlineFixText(out + [f], t0Ms: 0).unicodeScalars.count > room { continue }
             out.append(f)
         }
         return out
@@ -1655,11 +1672,17 @@ final class ClassController: ObservableObject {
         return outlineRemainder(full: text, sent: progress.sent)
     }
 
-    /// 提纲成功后：发出时和现在一样的更正算改好了（之后再改口按新的说法对照）
+    /// 提纲成功后：提纲现在按发出的说法（f.new）写了。之后对照的原文换成 f.new；
+    /// 回包前老师又改回原样或改成别的（在途更正过期），按实际结果重建一条 f.new → 现在的说法（五审 M13）
     private func commitOutlineFixes(_ sent: [OutlineFix]) {
-        for f in sent where outlineFixes[f.key] == f {
-            outlineFixes[f.key] = nil
+        for f in sent {
+            let now = outlineFixes[f.key]?.new ?? outlineMergedText[f.key]?.text ?? f.new
             outlineMergedText[f.key] = (f.atMs, f.new)
+            if PreValidity.compact(now) == PreValidity.compact(f.new) {
+                outlineFixes[f.key] = nil
+            } else {
+                outlineFixes[f.key] = OutlineFix(key: f.key, atMs: f.atMs, old: f.new, new: now)
+            }
         }
     }
 
@@ -1968,7 +1991,8 @@ final class ClassController: ObservableObject {
         }
 
         let ownPre: PreJob?
-        if callCanBeHandledInPlace {
+        // 五审 M08：答案页收起了也算——同一题目版本的答案在生成中或已成功，不另备一份
+        if callCanBeHandledInPlace || sheetProvablyAnswersQuestion {
             // 前台正开着同一题的答案（生成中或已完成）：点名判定照做，不另备一份快答
             ownPre = nil
         } else if available {
@@ -2026,6 +2050,16 @@ final class ClassController: ObservableObject {
     private func preemptIfNeededAndDispatchCall(hit: String) {
         // 前台答案页开着：先看能不能在原页处理（同题不抢占、不重答；新题后台备答）
         if UIApplication.shared.applicationState != .background, handleCallWhileOpen(hit: hit) { return }
+        // 五审 M08：答案页收起了，但同一题目版本的答案在生成中或已成功：就地升级成点名，不取消、不重问。
+        // 点名提醒照常出，点开就是这份
+        if UIApplication.shared.applicationState != .background, sheetProvablyAnswersQuestion {
+            let now = Date()
+            if callHapticEnabled && now.timeIntervalSince(lastCallHapticAt) >= 4 { Haptics.warning() }
+            lastCallHapticAt = now
+            upgradeSheetToCall(name: hit)
+            appendLog(event: "call_same_folded(at_ms=\(nowMs()))")
+            return
+        }
         if isAsking && askKind != .rollcall {
             cancelActiveAsk()
         }
@@ -2134,8 +2168,7 @@ final class ClassController: ObservableObject {
         guard timing.kind != "recap" else { return }
         let split = splitLead(answerText)
         guard !split.lead.isEmpty else { return }
-        let sentenceComplete = !split.rest.isEmpty || split.lead.last.map { "。！？!?」』”\"".contains($0) } == true
-        if sentenceComplete || force {
+        if leadSentenceComplete(split) || force {
             timing.leadAt = Date()
             askTiming = timing
         }
@@ -2231,6 +2264,11 @@ final class ClassController: ObservableObject {
             callName: hit
         )
         callNameByAt[t0] = hit
+        if let job = selectedPre {
+            // 五审 M07：接管仍在生成的备答时，立刻按当前页身份（t0）冻存原请求、证据、照片引用（称呼上面已记）。
+            // 之后中断（解锁、照片过期或撤权）再点“按原字幕重试”，按这份原请求重试，不落到最新字幕
+            noteAnswerBody(job.body, at: t0, evidence: job.usedTexts, photo: job.photo)
+        }
 
         let fallbackTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(ClassroomConstants.lockAlertFallbackSec * 1_000_000_000))
@@ -2252,8 +2290,7 @@ final class ClassController: ObservableObject {
             guard !pushedLead else { return }
             let split = splitLead(parsed.answer)
             guard !split.lead.isEmpty else { return }
-            let sentenceComplete = !split.rest.isEmpty || split.lead.last.map { "。！？!?」』”\"".contains($0) } == true
-            if sentenceComplete || force {
+            if leadSentenceComplete(split) || force {
                 pushedLead = true
                 fallbackTask.cancel()
                 TestNotifier.notify(
@@ -2271,11 +2308,15 @@ final class ClassController: ObservableObject {
             guard !Task.isCancelled, let self, self.isCurrent(token) else { return }
 
             if let job = selectedPre {
-                tryPushLead(from: job.text, force: job.done)
+                tryPushLead(from: job.text, force: job.done && job.error == nil)
                 if !job.done {
                     job.onUpdate = { [weak self] in
                         guard let self, self.isCurrent(token) else { return }
-                        tryPushLead(from: job.text, force: job.done)
+                        // 接管时请求体还没建好的，建好后补冻
+                        if self.answerBodyByAt[t0] == nil, job.body != nil {
+                            self.noteAnswerBody(job.body, at: t0, evidence: job.usedTexts, photo: job.photo)
+                        }
+                        tryPushLead(from: job.text, force: job.done && job.error == nil)
                     }
                     await self.awaitAdoptedPre(job)
                     job.onUpdate = nil
@@ -2310,6 +2351,9 @@ final class ClassController: ObservableObject {
                     self.askTiming = timing
                 }
                 self.activeSheet?.fromPre = false
+                // 改用当前字幕正式提问：换成这次真正发出的请求、证据和照片（不沿用备答的）
+                self.answerEvidenceByAt[t0] = nil
+                self.answerPhotoByAt[t0] = nil
             }
 
             // 无可用备答或备答失败：直接请求 answer
@@ -2755,8 +2799,10 @@ final class ClassController: ObservableObject {
                     self.finishAskError(token: token)
                     return
                 }
+                // 五审 M08：接管后被就地升级成点名的，回退重问用升级后的姓名（闭包里捕获的可能还是 nil）
+                let name = self.callNameByAt[job.t0] ?? callName
                 self.endAsk(token)
-                self.ask(more: 0, why: why, fresh: true, callName: callName, playHaptic: false)
+                self.ask(more: 0, why: why, fresh: true, callName: name, playHaptic: false)
                 return
             }
             let parsed = parseAnswer(job.text)
@@ -2765,7 +2811,8 @@ final class ClassController: ObservableObject {
             self.activeSheet?.isStreaming = false
             self.activeSheet?.status = "预备答案"
             self.chain = [QAItem(q: parsed.question, a: parsed.answer)]
-            self.recordMark(at: job.t0, kind: "answer", more: 0, answer: parsed, error: "", pre: true, name: callName)
+            self.recordMark(at: job.t0, kind: "answer", more: 0, answer: parsed, error: "", pre: true,
+                            name: self.callNameByAt[job.t0] ?? callName)
             self.finishAskSuccess(token: token)
         }
     }
@@ -3053,11 +3100,15 @@ final class ClassController: ObservableObject {
     private var sheetQuestions: [Date: (key: String?, text: String?, corrections: Int, known: [String: String])] = [:]
 
     /// 请求实际用到的字幕：身份 → 当时的正文
+    /// 刚取的回答窗口里每句实际送出的那段（answerRequest 写，紧接着的 usedTexts 读）
+    private var lastWindowPieces: [Int: String] = [:]
+
+    /// 证据按实际送出的片段记：最早一句只送了后半段的，只记后半段（五审 S02）
     private func usedTexts(_ used: Set<Int>) -> [String: String] {
         var out: [String: String] = [:]
         for (id, index) in sentenceIndexByKey where sentences.indices.contains(index) {
             let s = sentences[index]
-            if used.contains(s.seq) && !s.text.isEmpty { out[id] = s.text }
+            if used.contains(s.seq) && !s.text.isEmpty { out[id] = lastWindowPieces[s.seq] ?? s.text }
         }
         return out
     }
@@ -3292,9 +3343,12 @@ final class ClassController: ObservableObject {
     }
 
     /// 这份答案的请求里确实带着这句、且当时有正文
+    /// 快答确实看过这句：有证据，且送出的是这句的开头（只送了后半段的，后来这句成了题，题干快答没看到，不算；五审 S02）
     private func answerUsed(_ at: Date, key: String) -> Bool {
-        if let text = answerEvidenceByAt[at]?[key], !text.isEmpty { return true }
-        return false
+        guard let text = answerEvidenceByAt[at]?[key], !text.isEmpty else { return false }
+        guard let index = sentenceIndexByKey[key], sentences.indices.contains(index) else { return true }
+        let sent = PreValidity.compact(text), now = PreValidity.compact(sentences[index].text)
+        return now.isEmpty || now.hasPrefix(sent) || sent.hasPrefix(now)
     }
 
     /// 答案用过的字幕被修订：数字、否定、限制变了，或撤回，这份答案作废。只补标点、补完后半句不算
@@ -3417,6 +3471,15 @@ final class ClassController: ObservableObject {
         return (isAsking && sheet.isStreaming) || sheet.complete
     }
 
+    /// 答案页收起时用：除了 currentSheetAnswersQuestion，还要确有同题证据——当前有听清的题，
+    /// 且这份答案出题时记的就是它，或快答真的用到了这句（双方都没有题不算同题）（五审 M08）
+    private var sheetProvablyAnswersQuestion: Bool {
+        guard currentSheetAnswersQuestion, let sheet = activeSheet,
+              let cur = episode.current, !cur.text.isEmpty else { return false }
+        if let key = sheetQuestions[sheet.at]?.key { return key == cur.key }
+        return answerUsed(sheet.at, key: cur.key)
+    }
+
     /// 把当前这份答案就地升级成点名答案：记名、补跑深想（只一次），不重答
     private func upgradeSheetToCall(name: String) {
         guard let sheet = activeSheet else { return }
@@ -3454,11 +3517,13 @@ final class ClassController: ObservableObject {
         guard let cur = episode.current, !cur.text.isEmpty else {
             // 老师改了题、新题还没听清：琥珀条照常，第一次听清新题时绑定
             callWhileOpen = (hit, "", sheet.at, Date())
+            callWhileOpenHit = nameHits
             return true
         }
         if callHapticEnabled { Haptics.warning() }
         lastCallHapticAt = Date()
         callWhileOpen = (hit, cur.key, sheet.at, Date())
+        callWhileOpenHit = nameHits
         if preJob?.questionKey != cur.key || preJob?.error != nil {
             _ = startPre(key: cur.key, sentence: cur.text, allowWhileAsking: true)
         }
@@ -3479,6 +3544,7 @@ final class ClassController: ObservableObject {
     /// 主按钮、预览卡、点名提醒、切换都先走这里：已有同一题目版本的答案就直接展示或就地升级成点名，
     /// 只有确实没有可用任务才提交（有备答就接管）（F10）
     func answerPendingCall() -> Bool {
+        expirePendingCall()
         guard let call = livePendingCall, episode.current?.text.isEmpty == false else { return false }
         callWhileOpen = nil
         if currentSheetAnswersQuestion {
@@ -3546,11 +3612,25 @@ final class ClassController: ObservableObject {
     /// 点名时新题还没听清：第一次听清就绑定到那道题，以后普通换题不再显示“又点到你”
     private func bindPendingCall() {
         guard let call = callWhileOpen, call.key.isEmpty, let cur = episode.current, !cur.text.isEmpty else { return }
-        guard Date().timeIntervalSince(call.at) < Self.pendingCallBindSec else {
-            callWhileOpen = nil
-            return
-        }
+        // 超时后才听清新题（暂停期间、或先于下一拍计时器）：同样作废并通知界面撤提醒（五审 M09）
+        if expirePendingCall() { return }
         callWhileOpen = (call.name, cur.key, call.sheetAt, call.at)
+    }
+
+    /// 空键点名等新题超时：作废，记下是哪一次点名（只撤那一次的提醒），通知界面。
+    /// 计时器、绑定、点击提醒、主按钮都走这里（五审 M09）。返回 true 表示刚作废
+    /// 点名提醒被点时先查是否已超时（别的文件里的界面入口用）
+    func expirePendingCallOnTap() -> Bool { expirePendingCall() }
+
+    @discardableResult
+    private func expirePendingCall() -> Bool {
+        guard let call = callWhileOpen, call.key.isEmpty,
+              Date().timeIntervalSince(call.at) >= Self.pendingCallBindSec else { return false }
+        callWhileOpen = nil
+        expiredCallHit = callWhileOpenHit
+        expiredCalls += 1
+        appendLog(event: "call_expired(hit=\(callWhileOpenHit))")
+        return true
     }
 
     /// 还有效的待处理点名：题目已绑定且就是当前题；空键的还在等新题、没超时
@@ -3607,8 +3687,9 @@ final class ClassController: ObservableObject {
         let old = s.outline
         // 能不能联网补记另算；离线恢复后直接下课也要先把剩余正文存下（网络请求 0 次）
         let usable = health.outline ? flight.flatMap { $0.sessionId == s.id && Self.sameOutlineBody($0.old, old) ? $0 : nil } : nil
-        // 支持提纲不等于当前联网：下课前明确收到离线就不新发，只存本地快照（B06）
-        let allowNew = health.outline && linkState != .offline
+        // 支持提纲不等于当前联网：下课前明确收到离线就不新发，只存本地快照（B06）。
+        // 先暂停再下课时字幕连接已是 stopped，按设备网络的最后可靠状态判断（五审 S04）
+        let allowNew = health.outline && linkState != .offline && !NetReach.shared.offline
         let t0Ms = Int64((s.startedAt.timeIntervalSince1970 * 1000).rounded())
         var pending = outlinePending
         for (key, index) in sentenceIndexByKey where sentences.indices.contains(index) && !outlineMerged.contains(key) {
@@ -3622,7 +3703,8 @@ final class ClassController: ObservableObject {
         }
         // 短结论也补：按去掉前缀后的字数算，不受分钟数字位数影响
         let rest = outlineBatch(pending: Array(pending.values), t0Ms: t0Ms, newestFirst: false)
-        guard usable != nil || !pending.isEmpty else { return nil }
+        // 五审 M12：只剩更正（或要把存着的更正清掉）也要出 job，下课时同步更正集合；这时请求数为 0
+        guard usable != nil || !pending.isEmpty || outlineFixList != nil || old?.fixes != nil else { return nil }
         return FinalOutlineJob(sessionId: s.id, subject: s.title, old: old, pending: pending, finPending: outlinePending,
                                canFetch: usable != nil || (allowNew && rest.content >= 1),
                                allowNew: allowNew, gapped: outlineGapped, fixes: outlineFixList ?? [],
@@ -3693,8 +3775,10 @@ final class ClassController: ObservableObject {
                 }
             }
             for _ in 0..<(job.allowNew ? 3 : 0) {
+                // 每批新发前再查网络：断了就停，剩下的留着待整理（在途那次的结果照常接收）（五审 S04）
+                if NetReach.shared.offline { break }
                 // 更正顺带在补记请求里（只剩更正、没有新字幕时不为它单独发）
-                let sendFixes = Array(fixes.prefix(20))
+                let sendFixes = Self.pickOutlineFixes(fixes)
                 let fixText = outlineFixText(sendFixes, t0Ms: job.t0Ms)
                 let batch = outlineBatch(pending: Array(pending.values), t0Ms: job.t0Ms, newestFirst: false,
                                          latestMergedAtMs: latest,
@@ -3742,15 +3826,23 @@ final class ClassController: ObservableObject {
         let old = s.outline
         let t0Ms = Int64((s.startedAt.timeIntervalSince1970 * 1000).rounded())
         // 上课中优先最新：超长时最早的几句留在待整理里，下课再按时间补
-        let fixes = outlineFixesToSend()
-        let fixText = outlineFixText(fixes, t0Ms: t0Ms)
-        let batch = outlineBatch(pending: Array(outlinePending.values), t0Ms: t0Ms, newestFirst: true,
-                                 latestMergedAtMs: outlineLatestMergedAtMs,
-                                 maxChars: ClassroomConstants.outlineFeedMaxChars
-                                     - (fixText.isEmpty ? 0 : fixText.unicodeScalars.count + 1))
+        // 五审 M14：先按纯新字幕判断要不要发（门槛不受更正影响），再给更正留位置；
+        // 带上更正后正文不够门槛，这次就不带更正
+        let plain = outlineBatch(pending: Array(outlinePending.values), t0Ms: t0Ms, newestFirst: true,
+                                 latestMergedAtMs: outlineLatestMergedAtMs)
         // 门槛按正文字数（不含插补说明、前缀、换行），传输预算仍按完整标量算（B05）
         // 原来按含前缀的 40 字；一句 “[12] ” 前缀约 5 字、标点约一成，正文 30 字与原灵敏度相当
-        guard batch.content >= 30 else { return }
+        guard plain.content >= 30 else { return }
+        let wanted = outlineFixesToSend()
+        let wantedText = outlineFixText(wanted, t0Ms: t0Ms)
+        let withFixes = wantedText.isEmpty ? plain : outlineBatch(
+            pending: Array(outlinePending.values), t0Ms: t0Ms, newestFirst: true,
+            latestMergedAtMs: outlineLatestMergedAtMs,
+            maxChars: ClassroomConstants.outlineFeedMaxChars - wantedText.unicodeScalars.count - 1)
+        let keepFixes = withFixes.content >= 30
+        let fixes = keepFixes ? wanted : []
+        let fixText = keepFixes ? wantedText : ""
+        let batch = keepFixes ? withFixes : plain
 
         // 相同输入最多在下个周期重试一次。新字幕或修订后的定稿可重新合并。
         let retry = lastOutlineAttempt?.feed == batch
@@ -3952,6 +4044,7 @@ final class ClassController: ObservableObject {
             focus: tx.focus,
             prevOutline: clue
         )
+        lastWindowPieces = tx.evidenceTexts
         return (body, tx.evidenceSeqs)
     }
 
@@ -4181,12 +4274,8 @@ final class ClassController: ObservableObject {
             if let photo = self.answerPhoto, let reason = self.photoUnusable(photo) {
                 self.discardAnswerPhoto(questionChanged: reason == .question)
             }
-            // 空键点名等新题超时：作废，并通知界面撤掉对应的点名提醒（B03）
-            if let call = self.callWhileOpen, call.key.isEmpty,
-               Date().timeIntervalSince(call.at) >= Self.pendingCallBindSec {
-                self.callWhileOpen = nil
-                self.expiredCalls += 1
-            }
+            // 空键点名等新题超时：作废，并通知界面撤掉对应的点名提醒（B03、五审 M09）
+            self.expirePendingCall()
             if let since = self.calledPreviewAt, Date().timeIntervalSince(since) >= 60 {
                 self.calledPreviewAt = nil
                 self.refreshRoundPreview()

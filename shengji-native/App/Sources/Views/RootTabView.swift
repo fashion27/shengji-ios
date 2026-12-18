@@ -79,7 +79,7 @@ struct RootTabView: View {
         // 点名、下课倒计时、弹出答案：立刻恢复亮度
         .onChange(of: controller.nameHits) { _, _ in dimmer.wake() }
         // 空键点名等新题超时作废：撤掉对应的点名提醒
-        .onChange(of: controller.expiredCalls) { _, _ in ui.acknowledgeRollcall(controller) }
+        .onChange(of: controller.expiredCalls) { _, _ in ui.acknowledgeRollcall(controller, upTo: controller.expiredCallHit) }
         .onChange(of: ui.unseenRollcall?.at, initial: true) { _, at in controller.unseenAnswerAt = at }
         .onChange(of: ui.endDeadline) { _, deadline in if deadline != nil { dimmer.wake() } }
         .onChange(of: ui.showClass) { _, shown in if !shown { dimmer.restore() } }

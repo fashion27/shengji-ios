@@ -311,9 +311,11 @@ public enum AskStreamEvent: Equatable {
             guard let raw = dict[key], !(raw is NSNull) else { return false }
             return !ok(raw)
         }
+        // 五审 M05：JSONSerialization 的 true/false 和 0/1 都是 NSNumber，`is Bool`、`is NSNumber` 会互相桥接。
+        // 按 CF 类型分开：{"done":1}、{"ms":false} 都算坏记录
         let isString: (Any) -> Bool = { $0 is String }
-        let isBool: (Any) -> Bool = { !($0 is String) && $0 is Bool }
-        let isNumber: (Any) -> Bool = { !($0 is String) && $0 is NSNumber }
+        let isBool: (Any) -> Bool = { jsonBool($0) != nil }
+        let isNumber: (Any) -> Bool = { jsonNumber($0) != nil }
         if wrong("e", isString) || wrong("d", isString) || wrong("s", isString) || wrong("code", isString)
             || wrong("done", isBool) || wrong("fatal", isBool) || wrong("partial", isBool) || wrong("ms", isNumber) {
             return corrupt
@@ -321,20 +323,33 @@ public enum AskStreamEvent: Equatable {
 
         if let err = dict["e"] as? String {
             let code = dict["code"] as? String
-            let fatal = (dict["fatal"] as? Bool) ?? false
+            let fatal = dict["fatal"].flatMap(jsonBool) ?? false
             return .error(message: err, code: code, fatal: fatal)
         }
         if let piece = dict["d"] as? String {
             return .delta(piece)
         }
         if let stage = dict["s"] as? String {
-            let partial = (dict["partial"] as? Bool) ?? false
+            let partial = dict["partial"].flatMap(jsonBool) ?? false
             return .stage(stage, partial: partial)
         }
-        if let done = dict["done"] as? Bool, done {
-            return .done(ms: dict["ms"] as? Int)
+        if dict["done"].flatMap(jsonBool) == true {
+            let ms = dict["ms"].flatMap(jsonNumber).flatMap { Int(exactly: $0.doubleValue) }
+            return .done(ms: ms)
         }
         return .ignored
+    }
+
+    /// JSON 里的布尔值；数字 0/1 不算
+    static func jsonBool(_ raw: Any) -> Bool? {
+        guard !(raw is String), let num = raw as? NSNumber else { return nil }
+        return CFGetTypeID(num) == CFBooleanGetTypeID() ? num.boolValue : nil
+    }
+
+    /// JSON 里的数值；true/false 不算
+    static func jsonNumber(_ raw: Any) -> NSNumber? {
+        guard !(raw is String), let num = raw as? NSNumber else { return nil }
+        return CFGetTypeID(num) == CFBooleanGetTypeID() ? nil : num
     }
 }
 
@@ -444,7 +459,8 @@ private func questionHeader(_ anchor: String?) -> String {
 /// 中转按 Unicode 标量截取，筛选区间按 UTF-16 计数。先裁剪再拼区间，保证丢掉的
 /// 旧句既不占 16 个可用标记，也不参与之后的备答撤回判断。
 private func answerSegment(_ lines: [TranscriptSentence], prefix: String, limit: Int,
-                           marking: Bool, evidence: inout Set<Int>) -> (prefix: String, body: AskSegment) {
+                           marking: Bool, evidence: inout Set<Int>,
+                           pieces: inout [Int: String]) -> (prefix: String, body: AskSegment) {
     var head = prefix
     var skip = 0
     let text: String = lines.map(\.text).joined()
@@ -472,17 +488,22 @@ private func answerSegment(_ lines: [TranscriptSentence], prefix: String, limit:
             skip = 0
         }
         segment.append(line, marking: marking)
-        if line.text.contains(where: { !$0.isWhitespace }) { evidence.insert(line.seq) }
+        if line.text.contains(where: { !$0.isWhitespace }) {
+            evidence.insert(line.seq)
+            // 实际送出的那段（最早一句可能只送了后半段）
+            pieces[line.seq] = line.text
+        }
     }
     return (head, segment)
 }
 
 /// 仅回合答题扩展前文。普通提问维持已有窗口；多听和关闭筛选时保留正文且不发区间。
-/// evidenceSeqs 只对应实际送出的正文。锚点来自哪些句子由调用方另存。
+/// evidenceSeqs 只对应实际送出的正文；evidenceTexts 是每句实际送出的那段（超长裁掉开头时只有后半段，五审 S02）。
+/// 锚点来自哪些句子由调用方另存。
 public func answerWindow(
     sentences: [TranscriptSentence], nowMs: Int64, outlineUpto: Int?,
     anchor: String?, anchorAtMs: Int64?, more: Int, focusEnabled: Bool
-) -> (front: String, tail: String, focus: [String: [[Int]]]?, evidenceSeqs: Set<Int>) {
+) -> (front: String, tail: String, focus: [String: [[Int]]]?, evidenceSeqs: Set<Int>, evidenceTexts: [Int: String]) {
     let header = questionHeader(anchor)
     let tailFrom = nowMs - Int64(ClassroomConstants.tailSec * 1000)
     var frontFrom = tailFrom - Int64(ClassroomConstants.frontSec * 1000)
@@ -508,17 +529,18 @@ public func answerWindow(
     }
 
     var used = Set<Int>()
+    var pieces: [Int: String] = [:]
     let front = answerSegment(before, prefix: header,
                               limit: header.isEmpty ? 4000 : ClassroomConstants.frontMaxChars,
-                              marking: marking, evidence: &used)
-    let tail = answerSegment(after, prefix: "", limit: 2000, marking: marking, evidence: &used)
+                              marking: marking, evidence: &used, pieces: &pieces)
+    let tail = answerSegment(after, prefix: "", limit: 2000, marking: marking, evidence: &used, pieces: &pieces)
     var marks: [String: [[Int]]] = [:]
     if !front.body.spans.isEmpty { marks["front"] = front.body.spans }
     if !tail.body.spans.isEmpty { marks["tail"] = tail.body.spans }
     // 标签可能恰好跨两条字幕，甚至跨前后段。只对正文做一次等长替换。
     let body = quoteQuestionTag(front.body.text + tail.body.text) as NSString
     let split = front.body.text.utf16.count
-    return (front.prefix + body.substring(to: split), body.substring(from: split), marking ? marks : nil, used)
+    return (front.prefix + body.substring(to: split), body.substring(from: split), marking ? marks : nil, used, pieces)
 }
 
 /// 与网页 Live.recentText(sec) 一致。

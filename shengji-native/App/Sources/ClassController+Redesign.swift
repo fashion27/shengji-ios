@@ -86,9 +86,7 @@ extension ClassController {
         // 答案页开着时被点了新题、还没切过去：提醒条按新题的准备情况显示
         if let pending = pendingCallState { return pending }
         if let sheet = activeSheet, sheet.isNameCall, !sheet.isHistory {
-            if sheet.isStreaming { return .preparing }
-            if sheet.isError { return .failed }
-            return .ready
+            return sheet.rollcallState
         }
         if roundPreview?.called == true { return roundPreview?.canOpen == true ? .ready : .preparing }
         return .preparing
@@ -97,6 +95,11 @@ extension ClassController {
     /// 打开本节点名的答案（有预览卡就走预览卡）。
     /// saved：还没看的点名答案；它已被「刚讲了啥」等新答案顶掉时，换回它再打开（只读已有结果，不发新请求）
     func openRollcallAnswer(saved: ActiveSheet? = nil) {
+        // 等新题超时的点名：点它直接返回，不落回无关的旧答案（五审 M09）
+        if expirePendingCallOnTap() {
+            showToast("这次点名的新题没听清，提醒已撤掉")
+            return
+        }
         // 被点新题后先关了答案页：点提醒条直接按点名答新题（有备答就接管）
         if answerPendingCall() { return }
         // 新题还没听清：等着，不打开无关的旧答案（B03）
@@ -136,4 +139,13 @@ enum RollcallAnswerState {
     case preparing
     case ready
     case failed
+}
+
+extension ClassController.ActiveSheet {
+    /// 点名提醒条显示的状态：先看中断、未完成，再认明确成功。当前页和暂存的未读页共用（五审 S06）
+    var rollcallState: RollcallAnswerState {
+        if isStreaming { return .preparing }
+        if isError || interrupted || unfinished { return .failed }
+        return .ready
+    }
 }

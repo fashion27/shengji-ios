@@ -492,6 +492,9 @@ public struct OutlineLedger: Equatable {
     public var lastAtMs: Int64?
     /// 读到了上一版（没有序号）的流水并已按原顺序重放：调用方要存一份带序号的快照，完成迁移
     public var migratedLegacy = false
+    /// 快照和流水里出现过的每一版句子（含后来撤回、并进提纲的）。缺号后按字幕文件补缺时，
+    /// 和这些句子同一时刻或同样正文的不再补，免得把重放时撤回、改写过的句子复活（五审 M11）
+    public var seen: [OutlineLine] = []
 
     public init() {}
 
@@ -503,6 +506,7 @@ public struct OutlineLedger: Equatable {
         case "put":
             guard let line = e.line else { return false }
             maxSeq = max(maxSeq, line.seq)
+            seen.append(line)
             if !merged.contains(line.key) { pending[line.key] = line }
         case "del":
             guard let key = e.key else { return false }
@@ -530,15 +534,34 @@ public struct OutlineLedger: Equatable {
         for line in base?.pending ?? [] {
             ledger.pending[line.key] = line
             ledger.maxSeq = max(ledger.maxSeq, line.seq)
+            ledger.seen.append(line)
         }
         ledger.latestMergedAtMs = base?.latestMergedAtMs
         ledger.journalSeq = snap ?? 0
         ledger.maxJournalSeq = ledger.journalSeq
         var any = snap != nil
         let decoder = JSONDecoder()
+        // 五审 M10：读不出序号的坏行（写到一半）等下一条能读的流水来定位：下一条紧接着连续号，坏行就在已用上的范围里；
+        // 否则（或它就是最后一行）说不清丢了什么，记为不可信
+        var unplaced = false
         for raw in lines {
             guard let data = raw.data(using: .utf8),
-                  let e = try? decoder.decode(OutlineJournalEntry.self, from: data) else { continue }
+                  let e = try? decoder.decode(OutlineJournalEntry.self, from: data) else {
+                if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                // 正文解不出来时先尽量读外层序号：快照已覆盖的坏行可以不管，覆盖范围外的坏行要降低可信度
+                if let seq = outerSeq(raw) {
+                    any = true
+                    ledger.maxJournalSeq = max(ledger.maxJournalSeq, seq)
+                    if seq > ledger.journalSeq { ledger.trusted = false }
+                } else {
+                    unplaced = true
+                }
+                continue
+            }
+            if unplaced, let seq = e.seq {
+                if seq > ledger.journalSeq + 1 { ledger.trusted = false }
+                unplaced = false
+            }
             guard let seq = e.seq else {
                 if snap == nil {
                     any = true
@@ -566,7 +589,20 @@ public struct OutlineLedger: Equatable {
                 ledger.trusted = false
             }
         }
+        // 只有一行读不出的坏行、又没有快照：仍按“更早版本上的课”处理（nil）
+        if unplaced { ledger.trusted = false }
         return any ? ledger : nil
+    }
+
+    /// 坏行的外层序号：整行是合法对象时直接读，写到一半的按字面找 "seq":数字
+    static func outerSeq(_ raw: String) -> Int? {
+        if let data = raw.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            guard let n = obj["seq"].flatMap(AskStreamEvent.jsonNumber) else { return nil }
+            return Int(exactly: n.doubleValue)
+        }
+        guard let r = raw.range(of: #""seq"\s*:\s*([0-9]{1,15})(?=[\s,}]|$)"#, options: .regularExpression) else { return nil }
+        return Int(raw[r].drop(while: { !$0.isNumber }))
     }
 }
 
