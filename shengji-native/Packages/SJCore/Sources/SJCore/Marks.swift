@@ -80,14 +80,24 @@ public func outlineStillHasOld(_ outline: String, fix: OutlineFix) -> Bool {
     func digitish(_ c: Character) -> Bool { c.isNumber || c == "." }
     // 六审 02：逐行找，主题、要点之间留一个分隔记号。整份去掉空白后，
     // 行尾的“0.2”会和下一行的“15-20”连成“0.215”，被误当成旧说法已经没了
+    // 七审 01：分隔记号只用来判断数字边界，匹配时跳过它。老师原话“宽度600像素，高度400像素”
+    // 在提纲里可能写成“宽度600像素；高度400像素”，整句旧说法跨两个要点也要算找到
+    let mark: Character = "\u{1}"
     for row in outline.split(whereSeparator: \.isNewline) {
         let marked = row.replacingOccurrences(of: #"[｜|；;]"#, with: "\u{1}", options: .regularExpression)
-        let text = Array(PreValidity.compact(marked))
+        let chars = Array(PreValidity.compact(marked))
+        let pos = chars.indices.filter { chars[$0] != mark }
+        let text = pos.map { chars[$0] }
         guard text.count >= old.count else { continue }
         for start in 0...(text.count - old.count) where Array(text[start..<start + old.count]) == old {
-            let end = start + old.count
-            if let last = old.last, last.isNumber, end < text.count, digitish(text[end]) { continue }
-            if let first = old.first, first.isNumber, start > 0, digitish(text[start - 1]) { continue }
+            // 跳过的分隔记号两边都是数字：“0.2；5个”不能拼成“0.25”
+            let joins = (start..<start + old.count - 1).contains {
+                pos[$0 + 1] != pos[$0] + 1 && digitish(text[$0]) && digitish(text[$0 + 1])
+            }
+            if joins { continue }
+            let after = pos[start + old.count - 1] + 1, before = pos[start] - 1
+            if let last = old.last, last.isNumber, after < chars.count, digitish(chars[after]) { continue }
+            if let first = old.first, first.isNumber, before >= 0, digitish(chars[before]) { continue }
             return true
         }
     }

@@ -61,6 +61,13 @@ final class FifthReviewExtraTests: XCTestCase {
         XCTAssertTrue(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.2；15个样本", fix: f))
         XCTAssertFalse(outlineStillHasOld("5-14｜受力分析｜摩擦系数是0.25\n15-20｜实验｜记录结果", fix: f))
         XCTAssertFalse(outlineStillHasOld("对", fix: OutlineFix(key: "k", atMs: 0, old: "对", new: "")))
+        // 七审 01：旧说法整句跨两个要点（中间是分号）也算找到；分号两边的数字边界照旧
+        let w = OutlineFix(key: "w", atMs: 0, old: "宽度600像素，高度400像素", new: "宽度800像素，高度400像素")
+        XCTAssertTrue(outlineStillHasOld("10-15｜画布｜宽度600像素；高度400像素", fix: w))
+        XCTAssertFalse(outlineStillHasOld("10-15｜画布｜宽度800像素；高度400像素", fix: w))
+        let n = OutlineFix(key: "n", atMs: 0, old: "取值0.2", new: "取值0.25")
+        XCTAssertFalse(outlineStillHasOld("5-14｜参数｜取值0.2；5个", fix: OutlineFix(key: "x", atMs: 0, old: "取值0.25", new: "")))
+        XCTAssertTrue(outlineStillHasOld("5-14｜参数｜取值0.2；5个", fix: n))
         let old = try JSONDecoder().decode(OutlineFix.self, from: Data(#"{"key":"k","atMs":1,"old":"A","new":"B"}"#.utf8))
         XCTAssertNil(old.sent)
     }
