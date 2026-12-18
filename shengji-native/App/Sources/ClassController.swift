@@ -66,11 +66,25 @@ final class ClassController: ObservableObject {
         var fromPre: Bool = false
         var at: Date = Date()
         var isNameCall: Bool = false
+        /// 这份答案的提问意图，重试时原样继承（每次重试只换请求代号）：
+        /// 只是打开预览的不深想；点名确认的称呼要记进成功记录
+        var allowDeep: Bool = true
+        var callName: String?
         var answer: ParsedAnswer = ParsedAnswer()
         var recap: ParsedRecap = ParsedRecap()
         var moreCount: Int = 0
         /// 旧课答案所属的课程；笔记出处要按它找，不能按当前课程
         var course: String? = nil
+        /// 看答案时到点下课：答案页留着，只读，并注明录音已保存
+        var classEnded: Bool = false
+        /// 到点下课但本机没存上：不能写“已保存”
+        var classSaveFailed: Bool = false
+        /// 下课时答案还没生成完：保留已收到的文字，页面上标明只到这里
+        var unfinished: Bool = false
+        /// 生成中途被撤（照片失效、题目变更）：unfinished 同时为 true，页面写“中断，未完成”，给按原字幕重试
+        var interrupted: Bool = false
+        /// 这份答案的请求明确成功过（收到结束事件、有回答）。补跑深想只认这个
+        var complete: Bool = false
     }
 
     private struct AskTiming {
@@ -102,6 +116,10 @@ final class ClassController: ObservableObject {
         var task: Task<Void, Never>?
         var onUpdate: (() -> Void)?
         var photo: PhotoUse?
+        /// 备答实际发出的请求：被点名用上后，深想用同一份字幕
+        var body: AskBody?
+        /// 备答用到的字幕（身份 → 正文）：用上后核对这些句子有没有被改了数值
+        var usedTexts: [String: String] = [:]
     }
 
     struct CameraContext {
@@ -169,6 +187,8 @@ final class ClassController: ObservableObject {
     @Published var noteSummaries: [NotesSync.NoteSummary] = []
     @Published var prewarmState: NotesSync.PrewarmState = .idle
     @Published var health = RelayHealthInfo()
+    /// health 是从哪个中转查到的。上课前探测失败时，只有同一个中转的旧结果才能沿用
+    private var healthURL: String?
 
     // MARK: - 上课状态
 
@@ -191,6 +211,8 @@ final class ClassController: ObservableObject {
     @Published var finalizedCount = 0
     @Published var finalizedChars = 0
     @Published var nameHits = 0
+    /// 空键点名等新题超时作废的次数：界面据此撤掉点名提醒
+    @Published private(set) var expiredCalls = 0
     @Published var netState = "unknown"
     @Published var wsState = "idle"
     @Published var linkState: LiveClient.LinkState = .stopped
@@ -224,13 +246,25 @@ final class ClassController: ObservableObject {
 
     /// 换回一份被新答案顶掉的本节点名答案：追问链也换成它的，追问才会带对上下文
     func restoreRollcallSheet(_ sheet: ActiveSheet) {
+        var sheet = sheet
+        // 冻结请求已被淘汰的旧答：按只读打开，不按当下的题重建题目记录，也不能重试成新提问（B07）
+        if sheet.kind == .answer, !sheet.isHistory, answerBodyByAt[sheet.at] == nil {
+            sheet.isHistory = true
+            sheet.course = session?.title
+        }
         activeSheet = sheet
         let a = sheet.answer
         chain = sheet.isError || a.answer.isEmpty ? [] : [QAItem(q: a.question, a: a.answer)]
     }
+    /// 界面上还没看的点名答案（被别的页顶掉也留着）：它的冻结请求和题目记录不淘汰（B07）
+    var unseenAnswerAt: Date?
     private var stashedPreviewAt: Date?
     @Published var activeSheet: ActiveSheet? {
-        didSet { if calledPreviewAt != nil { refreshRoundPreview() } }
+        didSet {
+            if calledPreviewAt != nil { refreshRoundPreview() }
+            // 深想只在快答明确成功后由 finishAskSuccess 启动，不按答案页变化推断
+            if let sheet = activeSheet { noteSheetQuestion(sheet) }
+        }
     }
     @Published private(set) var roundPreview: RoundPreview?
     private var episode = EpisodeTracker()
@@ -258,6 +292,18 @@ final class ClassController: ObservableObject {
     private var client: LiveClient?
     private var soundHints: LiveSoundHints?
     private var captureEpoch = 0
+    /// 本次启动的身份：字幕键带上它，重启后 captureEpoch 从头计也不会和存下的积压撞键
+    private let runId = String(UUID().uuidString.prefix(8))
+
+    /// 字幕身份的唯一写法：启动、收音段、连接、字幕编号。写入和判断归属都走这里，免得两边格式不一致
+    private func captionKey(gen: Int, sentenceId: Int) -> String {
+        "\(captionPrefix(gen: gen))\(sentenceId)"
+    }
+
+    /// 本次启动、当前收音段、某条连接的字幕键前缀
+    private func captionPrefix(gen: Int) -> String {
+        "\(runId):\(captureEpoch):\(gen):"
+    }
 
     // 音频线程轻量锁（不阻塞主线程）
     private let framerLock = NSLock()
@@ -287,13 +333,31 @@ final class ClassController: ObservableObject {
     private var activeAskTask: Task<Void, Never>?
     private var askToken = 0
     private var askKind: AskKind?
+    /// 这次提问成功后要不要接着深想：点名和手动「帮我答」要；只是打开提前备答预览、追问、回顾不要
+    private var askDeep = false
     private var askTiming: AskTiming?
     private(set) var pendingAnswerAt: Date?
     private var chain: [QAItem] = []
     private var recentRecap: (text: String, at: Date)?
     private var outlineTask: Task<Void, Never>?
     private var notesTask: Task<Void, Never>?
-    private var lastOutlineAttempt: (feed: OutlineFeedResult, retried: Bool)?
+    private var lastOutlineAttempt: (feed: OutlineBatch, retried: Bool)?
+    /// 还没确认并进提纲的定稿（按字幕身份记账，保留正文；不随字幕缓冲裁剪丢失）
+    private var outlinePending: [String: OutlineLine] = [:]
+    /// 已确认并进提纲的字幕身份：之后的迟到修订不再重并
+    private var outlineMerged: Set<String> = []
+    /// 已整理进提纲的句子当时的正文（发现后来改口、撤回时作对照）
+    private var outlineMergedText: [String: (atMs: Int64, text: String)] = [:]
+    /// 已并进提纲后老师又改口或撤回的句子：下次本来就要发的提纲请求顺带更正，不为它单独多发
+    private var outlineFixes: [String: OutlineFix] = [:]
+    private var outlineLatestMergedAtMs: Int64?
+    /// 超长句分片的进度：key → 原句正文和已经并进提纲的 Unicode 标量数。
+    /// 退回中间稿时暂停（保留进度）；同一原句再次定稿就接着补剩下的；真的改写了就作废旧进度、整句重来
+    private var outlinePartialOf: [String: (full: String, sent: Int)] = [:]
+    /// 待整理流水的序号（连续递增，和提纲快照的 journalSeq 对得上）
+    private var outlineJournalSeq = 0
+    /// 恢复时流水缺号、有坏记录：缺的那部分已无法重建，这节课的提纲一直标“部分未整理”（四审 F12）
+    private var outlineGapped = false
     private var lastMovieHintAt: Date = .distantPast
     private var manualSubjectEditedAt: Date = .distantPast
 
@@ -302,7 +366,8 @@ final class ClassController: ObservableObject {
     private var secondsSinceOutline: Int = 0
     private var toastClearTask: Task<Void, Never>?
 
-    private static let maxVisibleCaptions = 40
+    // 上课页能往上翻看整节课。只是界面行数，问答仍按时间窗取字幕。
+    private static let maxVisibleCaptions = 300
     private static let maxStoredSentences = 400
     private static let trimStoredSentencesTo = 300
 
@@ -327,6 +392,24 @@ final class ClassController: ObservableObject {
     /// 底栏「提问」Tab 是否显示：仅运行中（未暂停）显示。
     var canAskNow: Bool {
         session != nil && isRunning && !isPaused
+    }
+
+    /// 能不能拍照：上课中，或录音暂停、意外中断时（照片照样存进本节，只是不用于问答）
+    var canTakePhoto: Bool {
+        guard let s = session, !s.ended else { return false }
+        return canAskNow || isPaused
+    }
+
+    /// 最近一次识别出字的时刻。声波图标只在有人说话时动，省电
+    private(set) var lastVoiceAt: Date?
+    var hearsVoice: Bool {
+        guard isRunning, !isPaused, let lastVoiceAt else { return false }
+        return Date().timeIntervalSince(lastVoiceAt) < 4
+    }
+
+    /// 最后一句有字的字幕是几点识别的。字幕断开时答案页据此注明「仅参考几点前的内容」
+    var lastCaptionAt: Date? {
+        sentences.last(where: { !$0.text.isEmpty }).map { Date(timeIntervalSince1970: TimeInterval($0.atMs) / 1000) }
     }
 
     var audioModeText: String {
@@ -395,6 +478,14 @@ final class ClassController: ObservableObject {
             self.settingsSaveMessage = "读取钥匙串失败 \(status)：\(KeychainProbe.message(status))"
         }
         self.batteryReadingText = Self.formatBattery(UIDevice.current.batteryLevel)
+        // 待整理流水写失败：记日志，马上把完整的待整理写进课程记录当快照（以后从快照重放，不靠缺了的流水）
+        store.onOutlineJournalError = { [weak self] sessionId, seq, why in
+            guard let self else { return }
+            self.appendLog(event: "outline_journal_failed(seq=\(seq.map(String.init) ?? "-"),\(why))")
+            // 只给写失败的那节课补快照：换了课就不拿新课的待整理去写（B04）
+            guard let s = self.session, s.id == sessionId else { return }
+            self.snapshotOutlineLedger(sessionId: s.id, base: s)
+        }
         if let latest = try? SessionLogStore.prune(in: logsDirectory, keep: 10).first {
             self.currentLogURL = latest
         }
@@ -498,7 +589,7 @@ final class ClassController: ObservableObject {
     }
 
     var cameraContext: CameraContext? {
-        guard canAskNow, let lesson = session?.id else { return nil }
+        guard canTakePhoto, let lesson = session?.id else { return nil }
         return CameraContext(lesson: lesson, epoch: captureEpoch, scope: photoScope,
                              questionKey: episode.current?.key, questionTime: episode.current?.atMs)
     }
@@ -545,6 +636,7 @@ final class ClassController: ObservableObject {
             let h = try await askClient.health(baseURL: url, pass: pass)
             guard settings.url.trimmingCharacters(in: .whitespacesAndNewlines) == url, settings.pass == pass else { return }
             self.health = h
+            self.healthURL = url
             photoHealthURL = h.ok && h.img ? photoEndpoint : nil
 
             var parts: [String] = []
@@ -581,6 +673,7 @@ final class ClassController: ObservableObject {
             }
         } catch {
             self.health = RelayHealthInfo()
+            self.healthURL = nil
             syncStatusText = error.localizedDescription
             if showCompletionToast {
                 showToast(error.localizedDescription)
@@ -694,7 +787,7 @@ final class ClassController: ObservableObject {
             if !storedReported { storedReported = true; onStored() }
         }
         defer { reportStored() }
-        guard let capture, let s = session, !s.ended, canAskNow,
+        guard let capture, let s = session, !s.ended, canTakePhoto,
               capture.lesson == s.id, capture.epoch == captureEpoch else { return }
         let sid = s.id
         let capturedAt = Date()
@@ -748,7 +841,7 @@ final class ClassController: ObservableObject {
         // 最后尝试写系统相册；没权限或失败时课程目录照片仍安全落盘
         reportStored()
         let savedToLibrary = await saveJPEGToPhotoLibrary(jpeg)
-        guard session?.id == sid, captureEpoch == capture.epoch, canAskNow else { return }
+        guard session?.id == sid, captureEpoch == capture.epoch, canTakePhoto else { return }
         if !saved {
             showToast("照片已存入本机，标记未保存，未用于问答")
         } else if savedToLibrary {
@@ -814,7 +907,12 @@ final class ClassController: ObservableObject {
         if let h = try? await askClient.health(baseURL: url, pass: pass),
            settings.url == url, settings.pass == pass {
             self.health = h
+            self.healthURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
             photoHealthURL = h.ok && h.img ? photoEndpoint : nil
+        } else if healthURL != url.trimmingCharacters(in: .whitespacesAndNewlines) {
+            // 换了中转又没探测到：不能沿用旧中转的能力（如深想），按默认能力上课
+            self.health = RelayHealthInfo()
+            self.healthURL = nil
         }
 
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -828,6 +926,18 @@ final class ClassController: ObservableObject {
             startedAt: now
         )
         self.session = newSession
+        deepByAt = [:]
+        deepTokenByAt = [:]
+        deepTasks.values.forEach { $0.cancel() }
+        deepTasks = [:]
+        deepBodyByAt = [:]
+        answerBodyByAt = [:]
+        sheetQuestions = [:]
+        invalidatedAnswers = []
+        answerEvidenceByAt = [:]
+        callNameByAt = [:]
+        answerPhotoByAt = [:]
+        retitleByAt = [:]
         store.save(newSession)
 
         let logURL = SessionLogStore.makeFileURL(in: logsDirectory, now: now)
@@ -893,11 +1003,14 @@ final class ClassController: ObservableObject {
         }
     }
 
-    private func cancelBackgroundRequests() {
+    /// keepOutlineFetch：下课时正在生成的提纲请求不取消，交给课末补记接着用，免得同样内容再付一次费
+    private func cancelBackgroundRequests(keepOutlineFetch: Bool = false) {
         notesTask?.cancel()
         notesTask = nil
         outlineTask?.cancel()
         outlineTask = nil
+        if !keepOutlineFetch { outlineFlight?.fetch.cancel() }
+        outlineFlight = nil
     }
 
     /// 暂停（裁决方案 B）：作废 gate 和备答 → 关 LiveClient → 关当前 m4a 段写 moov → 停引擎 → 记 pauses[] → 落盘。
@@ -1036,9 +1149,36 @@ final class ClassController: ObservableObject {
 
     /// 下课：停引擎与连接、落盘最后一段 m4a、标 ended = true、刷新历史列表。
     func endClass() {
+        // 正在看答案时到点下课：答案页不突然关掉，改成只读。还在生成的保留已收到的文字并标明没生成完；
+        // 回看中的旧答案照常。要在撤照片、取消请求之前先冻结：拍屏答题被作废会把答案换成错误页
+        var keptSheet: ActiveSheet?
+        var keptLive = false
+        if modal == .answer, var sheet = activeSheet {
+            let hasText = sheet.kind == .recap
+                ? !(sheet.recap.now.isEmpty && sheet.recap.points.isEmpty)
+                : !sheet.answer.answer.isEmpty
+            if sheet.isHistory {
+                keptSheet = sheet
+            } else if !sheet.isStreaming || hasText {
+                keptLive = true
+                if sheet.isStreaming {
+                    sheet.isStreaming = false
+                    sheet.unfinished = true
+                    sheet.status = "已下课，答案没生成完"
+                }
+                sheet.isHistory = true
+                sheet.course = session?.title
+                keptSheet = sheet
+            }
+        }
         setAnswerPhotoEnabled(false)
         cancelGate()
-        cancelBackgroundRequests()
+        let flight = outlineFlight
+        cancelBackgroundRequests(keepOutlineFetch: true)
+        // 课末补记：最后不到一个提纲周期的字幕还没进提纲，下课后补一次（只改本机记录）。
+        // 正在生成的那次提纲接着用，不取消重发
+        let finalOutline = finalOutlineJob(flight: flight)
+        if finalOutline?.flight == nil { flight?.fetch.cancel() }
         if isAsking {
             cancelActiveAsk()
         } else {
@@ -1062,7 +1202,18 @@ final class ClassController: ObservableObject {
                 s.pauses[lastIdx].until = now
             }
             s.ended = true
+            if let finalOutline {
+                // 不补记（离线、没东西可补）就按“补完”的规则标记；要补记的先标“部分未整理”，每批成功再更新
+                s.outline = Self.finalOutlineSnapshot(outline: finalOutline.old, pending: finalOutline.pending,
+                                                      done: !finalOutline.canFetch, gapped: finalOutline.gapped,
+                                                      fixes: finalOutline.fixes)
+            }
             if store.save(s) { savedSession = s }
+        }
+        // 存上了才写“已保存”
+        if keptLive {
+            keptSheet?.classEnded = savedSession != nil
+            keptSheet?.classSaveFailed = savedSession == nil
         }
 
         syncCountersFromAudio()
@@ -1073,10 +1224,20 @@ final class ClassController: ObservableObject {
         isPaused = false
         isMovieMode = false
         lastOutlineAttempt = nil
+        outlinePending = [:]
+        outlineMerged = []
+        outlineMergedText = [:]
+        outlineFixes = [:]
+        outlineLatestMergedAtMs = nil
+        outlinePartialOf = [:]
+        outlineJournalSeq = 0
+        outlineGapped = false
+        callWhileOpen = nil
+        retitleByAt = [:]
         movieHintVisible = false
         pendingAnswerAt = nil
-        activeSheet = nil
-        modal = nil
+        activeSheet = keptSheet
+        if keptSheet == nil { modal = nil }
         chain = []
         recentRecap = nil
         notesSync.clearActive()
@@ -1095,6 +1256,11 @@ final class ClassController: ObservableObject {
 
         reloadHistory()
         refreshCourseSuggestions(forceFill: false)
+        if let savedSession, let finalOutline, finalOutline.canFetch {
+            runFinalOutline(finalOutline, onDisk: savedSession.outline)
+        } else {
+            finalOutline?.flight?.fetch.cancel()
+        }
         guard let savedSession else {
             showToast("未能保存下课状态。请检查本机空间，暂未上传")
             return
@@ -1315,6 +1481,7 @@ final class ClassController: ObservableObject {
         let upto = unfinished.outline?.upto ?? 0
         guard !parsed.isEmpty else {
             nextSeq = upto
+            restoreOutlinePending(unfinished, restored: [])
             return
         }
 
@@ -1335,6 +1502,194 @@ final class ClassController: ObservableObject {
         captions = restoredSentences.suffix(Self.maxVisibleCaptions).map { s in
             CaptionLine(id: "restored:\(s.seq)", text: s.text, fin: true)
         }
+        // 待整理：存下的那份，加上最后一次提纲之后才有的字幕（按正文去重）
+        restoreOutlinePending(unfinished, restored: restoredSentences)
+    }
+
+    private func restoreOutlinePending(_ unfinished: ClassSession, restored: [TranscriptSentence]) {
+        outlinePending = [:]
+        outlineMerged = []
+        outlineMergedText = [:]
+        outlineFixes = [:]
+        outlineLatestMergedAtMs = nil
+        outlinePartialOf = [:]
+        outlineJournalSeq = 0
+        outlineGapped = unfinished.outline?.partial == true
+        for f in unfinished.outline?.fixes ?? [] {
+            outlineFixes[f.key] = f
+            outlineMergedText[f.key] = (f.atMs, f.old)
+        }
+        // 新格式：从提纲快照出发，按身份重放之后的流水（新增、修订、撤回、已整理、最近合并时间）
+        if let ledger = store.readOutlineLedger(sessionId: unfinished.id, base: unfinished.outline) {
+            outlinePending = ledger.pending
+            outlineMerged = ledger.merged
+            outlineLatestMergedAtMs = ledger.latestMergedAtMs
+            // 新流水从读到的最大序号之后编号；快照存的是当前完整状态（缺口后完整的记录也已按身份用上）
+            outlineJournalSeq = ledger.maxJournalSeq
+            nextSeq = max(nextSeq, ledger.maxSeq)
+            if !ledger.trusted {
+                // 流水中间缺了（写失败）、有坏记录或版本不认识：最后连续可信之后的按字幕文件补（宁可重并，不漏；
+                // 同样正文的不重复加），并一直标“部分未整理”
+                outlineGapped = true
+                let since = ledger.lastAtMs ?? 0
+                let known = Set(outlinePending.values.map { PreValidity.compact($0.text) })
+                for s in restored where s.atMs > since && !known.contains(PreValidity.compact(s.text)) {
+                    let key = "restored:\(s.seq)"
+                    outlinePending[key] = OutlineLine(key: key, seq: s.seq, atMs: s.atMs, text: s.text, movie: s.movie)
+                }
+                nextSeq = max(nextSeq, outlinePending.values.map(\.seq).max() ?? 0)
+            }
+            if !ledger.trusted || ledger.migratedLegacy {
+                // 上一版无序号的流水已按原顺序重放：存一份带序号的快照完成迁移，以后从这里接着重放
+                snapshotOutlineLedger(sessionId: unfinished.id, base: unfinished)
+            }
+            return
+        }
+        // 旧版本上的课（没有快照序号和流水）：存下的积压，加上最后一次提纲之后的字幕
+        for line in unfinished.outline?.pending ?? [] { outlinePending[line.key] = line }
+        let sinceMs = unfinished.outline.map { Int64(($0.at.timeIntervalSince1970 * 1000).rounded()) }
+        for s in restored {
+            let isNew = unfinished.outline == nil || s.atMs > (sinceMs ?? 0)
+            if isNew {
+                outlinePending["restored:\(s.seq)"] = OutlineLine(key: "restored:\(s.seq)", seq: s.seq, atMs: s.atMs,
+                                                                  text: s.text, movie: s.movie)
+            }
+        }
+        nextSeq = max(nextSeq, outlinePending.values.map(\.seq).max() ?? 0)
+        // 从这里起按新格式：先存一份带序号的快照
+        snapshotOutlineLedger(sessionId: unfinished.id, base: unfinished)
+    }
+
+    /// 在途提纲请求只依赖提纲正文（text、upto、at）：待整理、流水序号这些持久化元数据变了不影响它（B04）
+    static func sameOutlineBody(_ a: SessionOutline?, _ b: SessionOutline?) -> Bool {
+        let zero = Date(timeIntervalSince1970: 0)
+        return (a?.text ?? "") == (b?.text ?? "") && (a?.upto ?? 0) == (b?.upto ?? 0) && (a?.at ?? zero) == (b?.at ?? zero)
+    }
+
+    /// 把当前待整理写成提纲快照（带流水序号和最近合并时间），以后从这里重放。恢复后、流水出错后用
+    private func snapshotOutlineLedger(sessionId: String, base: ClassSession) {
+        var s = base
+        var o = s.outline ?? SessionOutline(text: "", at: Date(timeIntervalSince1970: 0), upto: 0)
+        o.pending = outlinePending.values.sorted { ($0.atMs, $0.seq) < ($1.atMs, $1.seq) }
+        o.journalSeq = outlineJournalSeq
+        o.latestMergedAtMs = outlineLatestMergedAtMs
+        o.fixes = outlineFixList
+        if outlineGapped { o.partial = true }
+        s.outline = o
+        if store.save(s) {
+            if session?.id == sessionId { session = s }
+        } else {
+            appendLog(event: "outline_snapshot_failed(seq=\(outlineJournalSeq))")
+        }
+    }
+
+    private func journalOutline(_ entries: [OutlineJournalEntry]) {
+        guard let id = session?.id, !entries.isEmpty else { return }
+        let numbered = entries.map { e -> OutlineJournalEntry in
+            var e = e
+            outlineJournalSeq += 1
+            e.seq = outlineJournalSeq
+            return e
+        }
+        store.appendOutlineJournal(sessionId: id, entries: numbered)
+    }
+
+    /// 定稿进待整理；修订更新正文（时间按第一次定稿）；撤回、退回中间稿就拿掉（发出过的旧正文不再算数，等新定稿再记）。
+    /// 已并进提纲的迟到修订不再重并。超长句分片的：同一原句再次定稿接着补剩下的，改写了整句重来。每次变化都记流水
+    private func noteOutlinePending(key: String) {
+        guard let index = sentenceIndexByKey[key], sentences.indices.contains(index) else { return }
+        let s = sentences[index]
+        if outlineMerged.contains(key) {
+            noteOutlineFix(key: key, sentence: s)
+            return
+        }
+        let text = s.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let before = outlinePending[key]
+        if text.isEmpty || !s.fin {
+            // 分片进度保留（暂停），同一原句再定稿时接着补
+            guard before != nil else { return }
+            outlinePending[key] = nil
+            journalOutline([.del(key)])
+            return
+        }
+        if let progress = outlinePartialOf[key], progress.full != text { outlinePartialOf[key] = nil }
+        let body = outlineRemaining(key: key, text: text)
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+        let line = OutlineLine(key: key, seq: s.seq, atMs: before?.atMs ?? s.atMs, text: body, movie: s.movie)
+        guard line != before else { return }
+        outlinePending[key] = line
+        journalOutline([.put(line)])
+    }
+
+    /// 已并进提纲的句子后来定稿改了说法或撤回：记成待更正（改回原样就撤掉）。中间稿不算。
+    /// 只认本次运行里记下原文的句子；课上不标“待核对”，下课还没更正上才在提纲页总体提示
+    private func noteOutlineFix(key: String, sentence s: TranscriptSentence) {
+        let text = s.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.fin || text.isEmpty, let base = outlineMergedText[key] else { return }
+        let old = outlineFixes[key]?.old ?? base.text
+        if PreValidity.compact(text) == PreValidity.compact(old) {
+            outlineFixes[key] = nil
+        } else {
+            outlineFixes[key] = OutlineFix(key: key, atMs: base.atMs, old: old, new: text)
+        }
+    }
+
+    /// 这次提纲请求要顺带的更正（按时间，最多约 1500 字，剩下的下次再带）
+    private func outlineFixesToSend() -> [OutlineFix] {
+        var out: [OutlineFix] = []
+        for f in outlineFixes.values.sorted(by: { ($0.atMs, $0.key) < ($1.atMs, $1.key) }) {
+            if !out.isEmpty, outlineFixText(out + [f], t0Ms: 0).unicodeScalars.count > 1500 { break }
+            out.append(f)
+        }
+        return out
+    }
+
+    private var outlineFixList: [OutlineFix]? {
+        outlineFixes.isEmpty ? nil : outlineFixes.values.sorted { ($0.atMs, $0.key) < ($1.atMs, $1.key) }
+    }
+
+    /// 超长句分片后还没发的部分（按原文 Unicode 标量区间）。正常定稿、退稿后再定稿、下课补入末句都用它（F13）。
+    /// text 是去掉首尾空白的整句；原句改写了就整句重来
+    private func outlineRemaining(key: String, text: String) -> String {
+        guard let progress = outlinePartialOf[key], progress.full == text else { return text }
+        return outlineRemainder(full: text, sent: progress.sent)
+    }
+
+    /// 提纲成功后：发出时和现在一样的更正算改好了（之后再改口按新的说法对照）
+    private func commitOutlineFixes(_ sent: [OutlineFix]) {
+        for f in sent where outlineFixes[f.key] == f {
+            outlineFixes[f.key] = nil
+            outlineMergedText[f.key] = (f.atMs, f.new)
+        }
+    }
+
+    /// 提纲确认成功：只把正文和发出时一样的记为已整理。返回要记的流水（提纲存盘后再写）
+    private func commitOutline(_ batch: OutlineBatch) -> [OutlineJournalEntry] {
+        let merged = outlineCommit(pending: &outlinePending, sent: batch)
+        for line in merged {
+            outlineMerged.insert(line.key)
+            outlineLatestMergedAtMs = max(outlineLatestMergedAtMs ?? line.atMs, line.atMs)
+        }
+        for line in merged {
+            // 分片发过的句子只记得最后一片，不拿它作改口对照
+            if outlinePartialOf[line.key] == nil { outlineMergedText[line.key] = (line.atMs, line.text) }
+            outlinePartialOf[line.key] = nil
+        }
+        var entries: [OutlineJournalEntry] = [.merged(merged.map(\.key), latest: outlineLatestMergedAtMs)]
+        for line in batch.lines {
+            guard let n = batch.parts[line.key] else { continue }
+            // 分片进度按原句累计：发出的是上次剩下的那段，就接着原来的计数
+            if let index = sentenceIndexByKey[line.key], sentences.indices.contains(index) {
+                let full = sentences[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prev = outlinePartialOf[line.key].flatMap { $0.full == full ? $0.sent : nil } ?? 0
+                // 发出的是原文 [prev, 末尾) 这段；分批前 trim 掉的开头空白也算已消耗，否则进度对不上会停住
+                if let sent = outlinePartialAdvance(full: full, prev: prev, sentText: line.text, n: n) {
+                    outlinePartialOf[line.key] = (full, sent)
+                }
+            }
+            if let rest = outlinePending[line.key] { entries.append(.put(rest)) } else { entries.append(.del(line.key)) }
+        }
+        return entries
     }
 
     private func handleLiveMessage(gen: Int, message: LiveMessage) {
@@ -1348,10 +1703,11 @@ final class ClassController: ObservableObject {
         // 换链重叠期内保留旧链的最后定稿，但不让旧链再发起点名。
         guard gen == nameGeneration || fin else { return }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { lastVoiceAt = Date() }
 
         let now = Date()
         let nowMs = Int64((now.timeIntervalSince1970 * 1000).rounded())
-        let key = "\(captureEpoch):\(gen):\(sentenceId)"
+        let key = captionKey(gen: gen, sentenceId: sentenceId)
 
         // 更新可见字幕列表
         if let idx = captions.firstIndex(where: { $0.id == key }) {
@@ -1391,6 +1747,8 @@ final class ClassController: ObservableObject {
             }
         }
 
+        noteOutlinePending(key: key)
+
         // 定稿的更正也必须参与判废。旧连接收尾只归档，不能触发或覆盖新连接的预览。
         if gen == nameGeneration {
             var excluded = isMovieMode
@@ -1406,16 +1764,26 @@ final class ClassController: ObservableObject {
             let oldQuestion = episode.current
             let start = episode.observe(key: key, text: text, final: fin, atMs: nowMs,
                                         names: pinyinMatcher.names, excluded: excluded)
-            if let photo = answerPhoto, photo.policy.isBound,
-               !photoIsCurrent(photo) || photo.policy.invalidated(by: text, key: key, names: pinyinMatcher.names,
-                                                                  excluded: excluded,
-                                                                  seq: sentenceIndexByKey[key].map { self.sentences[$0].seq }) {
-                discardAnswerPhoto()
+            if let photo = answerPhoto, photo.policy.isBound {
+                // 失效检查给出具体原因：题目变了（含题目编号变化）按改题处理，过期、撤权、重拍按照片失效处理
+                let reason = photoUnusable(photo)
+                if reason == .question {
+                    discardAnswerPhoto(questionChanged: true)
+                } else if reason != nil {
+                    discardAnswerPhoto(questionChanged: false)
+                } else if photo.policy.invalidated(by: text, key: key, names: pinyinMatcher.names, excluded: excluded,
+                                                   seq: sentenceIndexByKey[key].map { self.sentences[$0].seq }) {
+                    discardAnswerPhoto(questionChanged: true)
+                }
             }
             if oldQuestion?.key != episode.current?.key || oldQuestion?.text != episode.current?.text {
                 calledPreviewAt = nil
                 roundPreview = nil
             }
+            // 换题、更正、加限制：旧题还在跑的深想作废（只在确有变化时才动）
+            noteAnswerRevision(key: key, text: text, excluded: excluded)
+            bindPendingCall()
+            dropStaleDeep()
             if let job = preJob, job.questionKey != episode.current?.key ||
                 job.source.invalidated(by: text, key: key, names: pinyinMatcher.names,
                                        excluded: excluded) {
@@ -1424,9 +1792,19 @@ final class ClassController: ObservableObject {
             if (adoptedPre?.source ?? callEvidence)?.invalidated(by: text, key: key, names: pinyinMatcher.names,
                                                                excluded: excluded) == true {
                 if isAsking {
+                    // 原地标明，不换成新时间的错误页：保留原页的改题关系和已收到的文字
+                    let at = activeSheet?.at
                     cancelActiveAsk()
                     chain = []
-                    activeSheet = ActiveSheet(kind: .answer, status: "题目已变更，请重新提问", isError: true)
+                    if let at { markInvalid(at, key: !excluded && PreValidity.isCorrectionCue(text) ? key : nil) }
+                    if activeSheet?.answer.answer.isEmpty ?? true {
+                        activeSheet?.isError = true
+                        activeSheet?.status = "题目已变更，请重新提问"
+                    } else {
+                        activeSheet?.unfinished = true
+                        activeSheet?.interrupted = true
+                        activeSheet?.status = "题目已变更 · 中断，未完成"
+                    }
                 }
                 callEvidence = nil
                 calledPreviewAt = nil
@@ -1436,9 +1814,15 @@ final class ClassController: ObservableObject {
                text.isEmpty || pinyinMatcher.match(in: text) != source.hit {
                 retractNameCandidate()
             }
+            noteRetitle(key: key, text: text, excluded: excluded)
+            dropStaleDeep()
             if start && !excluded, let q = episode.current {
                 maybeStartPre(sentence: q.evidence[q.key] ?? q.text, key: q.key)
             }
+        } else {
+            // 旧连接收尾的修订也会改掉答案用过的字幕：照样判废（只是不再触发点名和备答）
+            noteAnswerRevision(key: key, text: text, excluded: false)
+            dropStaleDeep()
         }
         if text.isEmpty {
             _ = pinyinMatcher.feed(key: key, text: text, fin: fin, now: now)
@@ -1509,6 +1893,11 @@ final class ClassController: ObservableObject {
             resetRound()
             // 断线时未定稿的半句不能混入新请求。已经写入的定稿和本机录音原样保留。
             for i in sentences.indices where !sentences[i].fin { sentences[i].text = "" }
+            // 清掉的半句如果被答案用过，这份答案也作废
+            for (key, i) in sentenceIndexByKey where sentences.indices.contains(i) && !sentences[i].fin {
+                noteAnswerRevision(key: key, text: "", excluded: false)
+            }
+            dropStaleDeep()
             captions.removeAll { !$0.fin }
         }
         nameGeneration = gen
@@ -1579,7 +1968,10 @@ final class ClassController: ObservableObject {
         }
 
         let ownPre: PreJob?
-        if available {
+        if callCanBeHandledInPlace {
+            // 前台正开着同一题的答案（生成中或已完成）：点名判定照做，不另备一份快答
+            ownPre = nil
+        } else if available {
             // 这句定稿也可能先进入了普通问句路径。只有同一句发起的答复随判否撤销。
             ownPre = preJob?.triggerKey == key ? preJob : nil
         } else {
@@ -1632,6 +2024,8 @@ final class ClassController: ObservableObject {
     }
 
     private func preemptIfNeededAndDispatchCall(hit: String) {
+        // 前台答案页开着：先看能不能在原页处理（同题不抢占、不重答；新题后台备答）
+        if UIApplication.shared.applicationState != .background, handleCallWhileOpen(hit: hit) { return }
         if isAsking && askKind != .rollcall {
             cancelActiveAsk()
         }
@@ -1647,6 +2041,7 @@ final class ClassController: ObservableObject {
             group.addTask { [askClient] in
                 var out = ""
                 var gotErr = false
+                var gotDone = false
                 do {
                     try await askClient.streamAsk(baseURL: baseURL, pass: pass, body: body) { ev in
                         switch ev {
@@ -1654,11 +2049,13 @@ final class ClassController: ObservableObject {
                             out += piece
                         case .error:
                             gotErr = true
+                        case .done:
+                            gotDone = true
                         default:
                             break
                         }
                     }
-                    return gotErr ? .unsure : parseGate(out)
+                    return gotErr || !gotDone ? .unsure : parseGate(out)
                 } catch {
                     return .unsure
                 }
@@ -1703,6 +2100,7 @@ final class ClassController: ObservableObject {
         askToken += 1
         let token = askToken
         askKind = kind
+        askDeep = false
         isAsking = true
         askTiming = AskTiming(
             token: token,
@@ -1754,7 +2152,15 @@ final class ClassController: ObservableObject {
             }()
             appendLog(event: "ask_ok(kind=\(timing.kind),pre=\(timing.pre ? 1 : 0),call=\(timing.call ? 1 : 0),lead_ms=\(leadMs),ms=\(totalMs),img=\(activePhotoUse?.sentPath == nil ? 0 : 1))")
         }
+        activeSheet?.complete = true
+        if askDeep, let sheet = activeSheet { maybeStartDeep(sheet) }
         endAsk(token)
+    }
+
+    /// 快答、备答有可用的回答才算成功；没听清题目的那种照常算
+    static func answerUsable(_ parsed: ParsedAnswer) -> Bool {
+        !parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || parsed.question.hasPrefix("未听到明确提问")
     }
 
     private func finishAskError(token: Int) {
@@ -1812,6 +2218,7 @@ final class ClassController: ObservableObject {
         let selectedPre = isPreUsable() ? takePre() : nil
         let usePre = selectedPre != nil
         let token = beginAsk(.rollcall, logKind: "answer", pre: usePre)
+        askDeep = true
 
         activeSheet = ActiveSheet(
             kind: .answer,
@@ -1819,8 +2226,11 @@ final class ClassController: ObservableObject {
             isStreaming: true,
             fromPre: usePre,
             at: t0,
-            isNameCall: true
+            isNameCall: true,
+            // 锁屏建立答案时就记下称呼：直答失败、备答失败回退后重试都能找回姓名（F09）
+            callName: hit
         )
+        callNameByAt[t0] = hit
 
         let fallbackTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(ClassroomConstants.lockAlertFallbackSec * 1_000_000_000))
@@ -1876,6 +2286,7 @@ final class ClassController: ObservableObject {
                     let parsed = parseAnswer(job.text)
                     self.chain = [QAItem(q: parsed.question, a: parsed.answer)]
                     self.recordMark(at: job.t0, kind: "answer", more: 0, answer: parsed, error: "", pre: true, name: hit)
+                    self.noteAnswerBody(job.body, at: job.t0, evidence: job.usedTexts, photo: job.photo)
                     self.activeSheet = ActiveSheet(
                         kind: .answer,
                         status: "已提前备好（锁屏收到）",
@@ -1883,8 +2294,10 @@ final class ClassController: ObservableObject {
                         fromPre: true,
                         at: job.t0,
                         isNameCall: true,
+                        callName: hit,
                         answer: parsed
                     )
+                    self.callNameByAt[job.t0] = hit
                     self.finishAskSuccess(token: token)
                     return
                 }
@@ -1903,6 +2316,7 @@ final class ClassController: ObservableObject {
             var text = ""
             do {
                 let body = self.makeAnswerBody(more: 0, pre: false)
+                self.noteAnswerBody(body, at: t0, evidence: self.lastAnswerTexts, photo: self.activePhotoUse)
                 try await self.streamAskWithNotesRetry(body: body, photo: self.activePhotoUse) { ev in
                     guard self.isCurrent(token) else { throw CancellationError() }
                     switch ev {
@@ -1916,8 +2330,9 @@ final class ClassController: ObservableObject {
                     }
                 }
                 guard self.isCurrent(token) else { return }
-                tryPushLead(from: text, force: true)
                 let parsed = parseAnswer(text)
+                guard Self.answerUsable(parsed) else { throw AskHTTPError(status: 0, message: "没有拿到回答") }
+                tryPushLead(from: text, force: true)
                 self.chain = [QAItem(q: parsed.question, a: parsed.answer)]
                 self.recordMark(at: t0, kind: "answer", more: 0, answer: parsed, error: "", pre: false, name: hit)
                 self.activeSheet = ActiveSheet(
@@ -1926,6 +2341,7 @@ final class ClassController: ObservableObject {
                     isStreaming: false,
                     at: t0,
                     isNameCall: true,
+                    callName: hit,
                     answer: parsed
                 )
                 self.finishAskSuccess(token: token)
@@ -1992,12 +2408,15 @@ final class ClassController: ObservableObject {
     /// 预览里的完整答案只读现有结果或接管原请求，不启动另一笔付费任务。
     func openRoundAnswer() {
         guard canAskNow, let preview = roundPreview, preview.canOpen else { return }
+        // 这份预览正是被点名的新题：按点名接管（只消费一次），不当普通问答打开
+        if answerPendingCall() { return }
         if preview.called, calledPreviewAt != nil, activeSheet?.isNameCall == true {
             if let use = activePhotoUse, validPhoto(for: use) == nil { return }
             modal = .answer
         } else if !isAsking, !episode.expire(atMs: nowMs()), isPreUsable(), let job = takePre() {
             cancelGate()
-            adoptPre(job: job, why: "", allowFallback: false)
+            // 只是打开提前备答预览（没被点名）：不跑深想
+            adoptPre(job: job, why: "", allowFallback: false, deep: false)
         } else {
             roundPreview = nil
         }
@@ -2064,7 +2483,9 @@ final class ClassController: ObservableObject {
         guard session != nil, isRunning, !isPaused, !isMovieMode, health.kindsOk,
               allowWhileAsking || !isAsking,
               preCount < ClassroomConstants.preMax,
-              now.timeIntervalSince(lastPreAt) >= ClassroomConstants.preGapSec
+              now.timeIntervalSince(lastPreAt) >= ClassroomConstants.preGapSec,
+              // 普通成题和点名候选共用：前台开着同一题、还能用的答案，不另备一份（在扣额度、记时间之前判断）
+              !callCanBeHandledInPlace
         else { return nil }
         lastPreAt = now
         preCount += 1
@@ -2075,6 +2496,8 @@ final class ClassController: ObservableObject {
         let job = PreJob(source: evidenceSnapshot(used, key: key, text: sentence),
                          notesHash: notesSync.activeHash, triggerKey: key, questionKey: episode.current?.key)
         job.photo = bindAnswerPhoto(atMs: atMs, used: used, evidence: job.source)
+        job.body = body
+        job.usedTexts = usedTexts(used)
         preJob = job
         job.onUpdate = { [weak self, weak job] in
             guard let self, let job, self.preJob === job else { return }
@@ -2097,6 +2520,7 @@ final class ClassController: ObservableObject {
                         break
                     }
                 }
+                if !Self.answerUsable(parseAnswer(job.text)) { job.error = "没有拿到回答" }
             } catch is CancellationError {
                 job.error = "abort"
             } catch {
@@ -2113,6 +2537,8 @@ final class ClassController: ObservableObject {
 
     func onAskTapped() {
         guard session != nil else { return }
+        // 有待处理的点名新题：和预览、提醒走同一个接管入口，不按普通提问取走它的备答（F10）
+        if !isPaused, answerPendingCall() { return }
         if roundPreview?.called == true { openRoundAnswer(); return }
         if isAsking {
             // 生成中把答案卡收起后，再点提问直接重新弹出，不发新请求
@@ -2127,7 +2553,26 @@ final class ClassController: ObservableObject {
         ask(more: 0, why: "", fresh: false)
     }
 
-    func ask(more: Int = 0, why: String = "", fresh: Bool = false, callName: String? = nil, playHaptic: Bool = true) {
+    /// 快答失败后重试：用失败那次冻结的字幕，不抓几秒后的新字幕。已认出新题就切到新题（先接管备答）
+    func retryAnswer(_ sheet: ActiveSheet) {
+        guard sheet.kind == .answer, !sheet.isHistory else { return }
+        if newQuestionWhileOpen != nil {
+            switchToNewQuestion()
+            return
+        }
+        // 老师正在改题、新题还没听清：不拿旧题重发
+        if case .retitled = sheetNotice { return }
+        guard let body = answerBodyByAt[sheet.at] else {
+            showToast("原题的字幕已经不在，按最新字幕重新提问")
+            ask(more: sheet.moreCount, why: "重新提问", fresh: true)
+            return
+        }
+        // 按这份答案的意图重试：只是打开预览的不深想；点名、手动提问的照常深想
+        ask(more: sheet.moreCount, why: "重试", frozen: (body, sheet), frozenDeep: sheet.allowDeep)
+    }
+
+    func ask(more: Int = 0, why: String = "", fresh: Bool = false, callName requestedCall: String? = nil, playHaptic: Bool = true,
+             frozen: (body: AskBody, sheet: ActiveSheet)? = nil, frozenDeep: Bool = true) {
         guard session != nil, !isAsking else { return }
         guard !isPaused else {
             showToast("已暂停，点继续后再提问")
@@ -2135,35 +2580,69 @@ final class ClassController: ObservableObject {
         }
         cancelGate()
 
-        let isCall = callName != nil
-        if !isCall && fresh && more == 0 { resetRound() }
+        // 重试先从冻结意图恢复称呼（原页、按出题时刻的映射），再决定请求种类、日志和记录（F09）
+        let callName = requestedCall ?? frozen.flatMap { $0.sheet.callName ?? callNameByAt[$0.sheet.at] }
+        let isCall = callName != nil || frozen?.sheet.isNameCall == true
+        if !isCall && fresh && more == 0 && frozen == nil { resetRound() }
         // 前台在原位置显示首句。已打开的答案层仍更新原层，放片时保持原有提醒。
         calledPreviewAt = isCall && !isMovieMode && modal != .answer ? Date() : nil
-        if isCall && playHaptic && callHapticEnabled {
+        // 重试是同一次点名：不再震动
+        if isCall && playHaptic && frozen == nil && callHapticEnabled {
             Haptics.warning()
         }
 
-        if more == 0, !fresh, isPreUsable(), let job = takePre() {
+        if more == 0, !fresh, frozen == nil, isPreUsable(), let job = takePre() {
             adoptPre(job: job, why: why, callName: callName)
             return
         }
 
         dropPre()
         let token = beginAsk(isCall ? .rollcall : .manual, logKind: "answer", pre: false)
+        askDeep = frozen == nil ? true : frozenDeep
         if more == 0 { chain = [] }
         let t0 = Date()
+        let oldQuestion = frozen.flatMap { sheetQuestions[$0.sheet.at] }
         activeSheet = ActiveSheet(
             kind: .answer,
             status: why.isEmpty ? "处理中" : "\(why) · 处理中",
             isStreaming: true,
+            fromPre: frozen?.sheet.fromPre ?? false,
             at: t0,
             isNameCall: isCall,
+            allowDeep: frozen == nil ? true : frozenDeep,
+            callName: callName,
             moreCount: more
         )
+        if let name = activeSheet?.callName { callNameByAt[t0] = name }
+        // 重试的还是原来那道题：换题判断沿用原题
+        if let q = oldQuestion { sheetQuestions[t0] = q }
+        if let f = frozen {
+            answerEvidenceByAt[t0] = answerEvidenceByAt[f.sheet.at]
+            if invalidatedAnswers.contains(f.sheet.at) { invalidatedAnswers.insert(t0) }
+        }
         if calledPreviewAt == nil { modal = .answer }
 
         // 在当前事件内冻结正式请求的原题和证据，避免异步启动前被同编号的修订替换。
-        let body = makeAnswerBody(more: more, pre: false)
+        let body: AskBody
+        if let frozen {
+            activePhotoUse = nil
+            // 原题带了拍屏：这张图还有效（同一张、没过期、没被换题作废）就照样带上；
+            // 已失效就明说只按字幕答，不悄悄退化成纯文字
+            if let use = answerPhotoByAt[frozen.sheet.at] {
+                if validPhoto(for: use) != nil {
+                    activePhotoUse = use
+                } else {
+                    showToast("原来的拍屏已失效，这次只按字幕回答；需要看图可重拍后再问")
+                }
+            }
+            // 主动点重试是正式提问：扣正式额度（三方讨论后按 Neon 的意见），预览原来的备答标记不沿用
+            var retried = frozen.body
+            retried.pre = nil
+            body = retried
+        } else {
+            body = makeAnswerBody(more: more, pre: false)
+        }
+        noteAnswerBody(body, at: t0, evidence: frozen == nil ? lastAnswerTexts : nil, photo: activePhotoUse)
         let photo = activePhotoUse
         activeAskTask?.cancel()
         activeAskTask = Task { [weak self] in
@@ -2192,6 +2671,8 @@ final class ClassController: ObservableObject {
                 slowTask.cancel()
                 guard self.isCurrent(token) else { return }
                 let parsed = parseAnswer(text)
+                // 正常结束但只有问题行、没有回答：不算成功（不记成功、不深想）
+                guard Self.answerUsable(parsed) else { throw AskHTTPError(status: 0, message: "没有拿到回答") }
                 self.noteLeadIfReady(token: token, answerText: parsed.answer, force: true)
                 let sec = String(format: "%.1f 秒", Date().timeIntervalSince(t0))
                 self.activeSheet?.answer = parsed
@@ -2218,11 +2699,14 @@ final class ClassController: ObservableObject {
         }
     }
 
-    private func adoptPre(job: PreJob, why: String, callName: String? = nil, allowFallback: Bool = true) {
+    private func adoptPre(job: PreJob, why: String, callName: String? = nil, allowFallback: Bool = true,
+                          deep: Bool = true) {
         let isCall = callName != nil
         let token = beginAsk(isCall ? .rollcall : .manual, logKind: "answer", pre: true)
+        askDeep = deep
         chain = []
         let initialParsed = job.text.isEmpty ? ParsedAnswer() : parseAnswer(job.text)
+        noteAnswerBody(job.body, at: job.t0, evidence: job.usedTexts, photo: job.photo)
         activeSheet = ActiveSheet(
             kind: .answer,
             status: job.done ? "预备答案" : (why.isEmpty ? "提前备答中" : "\(why) · 提前备答中"),
@@ -2230,6 +2714,8 @@ final class ClassController: ObservableObject {
             fromPre: true,
             at: job.t0,
             isNameCall: isCall,
+            allowDeep: deep,
+            callName: callName,
             answer: initialParsed
         )
         if calledPreviewAt == nil { modal = .answer }
@@ -2262,7 +2748,10 @@ final class ClassController: ObservableObject {
             }
             if job.error != nil || job.text.isEmpty {
                 if !allowFallback {
-                    self.activeSheet = ActiveSheet(kind: .answer, status: "备答未完成，可重新问", isError: true)
+                    // 原地标错：保留答案身份（出题时刻）、预览来源和题目记录，重试才能用原来那份字幕
+                    self.activeSheet?.isStreaming = false
+                    self.activeSheet?.isError = true
+                    self.activeSheet?.status = "备答未完成，可重新问"
                     self.finishAskError(token: token)
                     return
                 }
@@ -2320,6 +2809,8 @@ final class ClassController: ObservableObject {
                 slowTask.cancel()
                 guard self.isCurrent(token) else { return }
                 let parsed = parseAnswer(text)
+                // 正常结束但只有问题行、没有回答：不算成功（不记成功、不深想）
+                guard Self.answerUsable(parsed) else { throw AskHTTPError(status: 0, message: "没有拿到回答") }
                 self.noteLeadIfReady(token: token, answerText: parsed.answer, force: true)
                 self.chain.append(QAItem(q: parsed.question, a: parsed.answer))
                 let sec = String(format: "%.1f 秒", Date().timeIntervalSince(t0))
@@ -2348,17 +2839,16 @@ final class ClassController: ObservableObject {
 
     func recap() {
         guard session != nil, !isAsking else { return }
-        guard !isPaused else {
-            showToast("已暂停，点继续后再提问")
-            return
-        }
         cancelGate()
         guard health.kindsOk else {
             showToast("中转不支持「刚讲了啥」")
             return
         }
 
-        let tx = askTranscript(sentences: sentences, nowMs: nowMs(), tailSec: ClassroomConstants.recapSec,
+        // 暂停或录音中断时只总结已录的内容：以最后一句字幕的时间为准往前取 3 分钟
+        let lastHeard = sentences.last(where: { !$0.text.isEmpty })?.atMs
+        let refMs = isPaused ? (lastHeard.map { $0 + 1000 } ?? nowMs()) : nowMs()
+        let tx = askTranscript(sentences: sentences, nowMs: refMs, tailSec: ClassroomConstants.recapSec,
                                frontSec: 0, focusEnabled: textFocusEnabled)
         let tail = tx.tail
         if tail.count < 10 {
@@ -2532,60 +3022,799 @@ final class ClassController: ObservableObject {
         modal = .answer
     }
 
+    // MARK: - 深想（第二批）
+
+    /// stale：老师换题或更正后，旧题的深想作废，不再显示
+    enum DeepStatus: Equatable { case running, done, failed, stale }
+
+    struct DeepState: Equatable {
+        var status: DeepStatus
+        var result = ParsedDeep()
+        /// 换过的角度，再换时告诉中转避开
+        var avoid: [String] = []
+        /// 正在换两个角度
+        var refreshing = false
+    }
+
+    private static let deepTimeoutSec: Double = 20
+
+    /// 每份答案（按出题时刻）各自的深想。旧题、过期的深想不会推到新题上
+    @Published var deepByAt: [Date: DeepState] = [:]
+    private var deepTokenByAt: [Date: Int] = [:]
+    private var deepToken = 0
+    private var deepTasks: [Date: Task<Void, Never>] = [:]
+    /// 第一次深想时冻结的请求：重试、换角度都用原题当时的字幕，不拿换题后的新字幕
+    private var deepBodyByAt: [Date: AskBody] = [:]
+    /// 每份答案的快答实际发出的请求（字幕正文和坐标）。深想用这一份，不在快答出完后重新读字幕：
+    /// 快答生成期间老师换了题，也不会把新题的字幕和旧题的快答拼在一起
+    private var answerBodyByAt: [Date: AskBody] = [:]
+    /// 答案出现时老师正在问的题，用来发现答案页开着时换了题或更正了题。
+    /// 没识别出题目时记下当时已有的字幕编号：之后新出现的句子成题才算换题
+    private var sheetQuestions: [Date: (key: String?, text: String?, corrections: Int, known: [String: String])] = [:]
+
+    /// 请求实际用到的字幕：身份 → 当时的正文
+    private func usedTexts(_ used: Set<Int>) -> [String: String] {
+        var out: [String: String] = [:]
+        for (id, index) in sentenceIndexByKey where sentences.indices.contains(index) {
+            let s = sentences[index]
+            if used.contains(s.seq) && !s.text.isEmpty { out[id] = s.text }
+        }
+        return out
+    }
+
+    /// 每份答案用到的拍屏（只记引用，不存图）：重试时重新检查这张图还能不能用
+    private var answerPhotoByAt: [Date: PhotoUse] = [:]
+
+    private func noteAnswerBody(_ body: AskBody?, at: Date, evidence: [String: String]? = nil, photo: PhotoUse? = nil) {
+        if let evidence, answerEvidenceByAt[at] == nil { answerEvidenceByAt[at] = evidence }
+        if let photo { answerPhotoByAt[at] = photo }
+        guard let body else { return }
+        answerBodyByAt[at] = body
+        // 超过 24 份淘汰最早的，关联数据一起清；正在显示、在途深想、待切换点名的那份不淘汰
+        let keep: Set<Date> = Set([activeSheet?.at, callWhileOpen?.sheetAt, unseenAnswerAt, at].compactMap { $0 })
+            .union(deepTokenByAt.keys)
+        if answerBodyByAt.count > 24, let oldest = answerBodyByAt.keys.filter({ !keep.contains($0) }).min() {
+            forgetAnswer(oldest)
+        }
+    }
+    /// 一份答案的冻结请求、题目记录、证据、照片引用、改题计时等一起清掉
+    private func forgetAnswer(_ at: Date) {
+        answerBodyByAt[at] = nil
+        deepBodyByAt[at] = nil
+        sheetQuestions[at] = nil
+        answerEvidenceByAt[at] = nil
+        answerPhotoByAt[at] = nil
+        invalidatedAnswers.remove(at)
+        retitleByAt[at] = nil
+        callNameByAt[at] = nil
+    }
+
+    /// 演示截图用：假装老师问了新问题
+    var demoNewQuestion: String?
+    /// 答案页开着时又被确认点名、题目已变：等学生点切换（只留最新一题）
+    @Published private var callWhileOpen: (name: String, key: String, sheetAt: Date, at: Date)?
+    /// 点名时新题还没听清：这么久还没听清就作废，不让以后别的题绑定旧点名
+    private static let pendingCallBindSec: TimeInterval = 60
+    /// 每份答案的改题计时（按出题时刻）
+    @Published private var retitleByAt: [Date: (at: Date, corrections: Int, keys: Set<String>)] = [:]
+    /// 同题被点名就地转成点名的答案（按出题时刻）：记录、点名筛选都要算它
+    private var callNameByAt: [Date: String] = [:]
+    /// 答案用过的字幕后来改了数字、否定、限制，或撤回：这份答案作废（按出题时刻）
+    private var invalidatedAnswers: Set<Date> = []
+    /// 每份答案实际用过的字幕（身份 → 当时的正文）
+    private var answerEvidenceByAt: [Date: [String: String]] = [:]
+    private var lastAnswerTexts: [String: String] = [:]
+    private var lastCallHapticAt: Date = .distantPast
+
+    func deepState(for sheet: ActiveSheet) -> DeepState? { deepByAt[sheet.at] }
+
+    /// 快答出完后自动深想：被点名或手动「帮我答」的答案。追问、回顾、回看、没听清的题不跑；
+    /// 提前备答只有在被点名用上时才跑（把已显示的快答当草稿）
+    private func maybeStartDeep(_ sheet: ActiveSheet) {
+        guard health.deep, session != nil, sheet.kind == .answer, !sheet.isStreaming, !sheet.isError,
+              sheet.complete, !sheet.isHistory, !sheet.answer.answer.isEmpty,
+              !sheet.answer.question.hasPrefix("未听到明确提问"),
+              deepByAt[sheet.at] == nil,
+              // 快答生成期间老师已换题、更正：旧题不再花钱深想
+              !questionMovedOn(sheet),
+              // 快答那份字幕已经不在（被清理、旧数据）：不拿此刻的字幕和旧快答拼在一起
+              deepBodyByAt[sheet.at] != nil || answerBodyByAt[sheet.at] != nil else { return }
+        runDeep(for: sheet, avoid: [])
+    }
+
+    /// 重试、换角度只给当前这道题：已回看、老师已换题或更正了题时不给
+    func canActOnDeep(_ sheet: ActiveSheet) -> Bool {
+        !sheet.isHistory && !questionMovedOn(sheet)
+    }
+
+    /// 深想失败后重试（只重试深想，不重答快答）
+    func retryDeep() {
+        guard let sheet = activeSheet, sheet.kind == .answer, health.deep, canActOnDeep(sheet),
+              deepByAt[sheet.at]?.status == .failed else { return }
+        runDeep(for: sheet, avoid: [])
+    }
+
+    /// 换两个角度：带上已经给过的角度，让中转避开
+    func refreshAngles() {
+        guard let sheet = activeSheet, health.deep, canActOnDeep(sheet), var state = deepByAt[sheet.at],
+              state.status == .done, !state.refreshing else { return }
+        let avoid = Array((state.avoid + state.result.angles.map(\.avoidKey)).suffix(6))
+        state.refreshing = true
+        deepByAt[sheet.at] = state
+        runDeep(for: sheet, avoid: avoid)
+    }
+
+    private func runDeep(for sheet: ActiveSheet, avoid: [String]) {
+        let at = sheet.at
+        let anglesOnly = !avoid.isEmpty
+        if !anglesOnly { deepByAt[at] = DeepState(status: .running) }
+        deepToken += 1
+        let token = deepToken
+        deepTokenByAt[at] = token
+        guard var body = deepBodyByAt[at] ?? makeDeepBody(sheet: sheet) else {
+            deepByAt[at] = nil
+            deepTokenByAt[at] = nil
+            return
+        }
+        deepBodyByAt[at] = body
+        body.avoid = avoid.isEmpty ? nil : avoid
+        let t0 = Date()
+        deepTasks[at]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            var text = ""
+            var ended = false
+            do {
+                try await self.streamAskWithNotesRetry(body: body) { ev in
+                    switch ev {
+                    case .delta(let piece):
+                        text += piece
+                    case .done:
+                        ended = true
+                    case .error(let msg, _, _):
+                        throw AskHTTPError(status: 500, message: msg)
+                    default:
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                // 没收到结束标记就是中途断了：算失败，给重试，不当成“没有可补充”
+                guard ended else { throw AskHTTPError(status: 0, message: "深想中断") }
+                self.finishDeep(at: at, token: token, text: text, anglesOnly: anglesOnly, avoid: avoid, t0: t0)
+            } catch {
+                self.failDeep(at: at, token: token, anglesOnly: anglesOnly, t0: t0)
+            }
+        }
+        deepTasks[at] = task
+        // 约 20 秒还没回来就算失败：到点立刻显示失败、作废这次请求，不再推到答案页，也不自动重试
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.deepTimeoutSec))
+            guard let self, self.deepTokenByAt[at] == token else { return }
+            self.failDeep(at: at, token: token, anglesOnly: anglesOnly, t0: t0, why: "timeout")
+            task.cancel()
+        }
+    }
+
+    /// 老师换题或更正了题：旧题还在跑的深想作废（已经显示的结果保留）。
+    /// 每个深想按自己的出题时刻核对，答案页换成别的页（看旧课、刚讲了啥）时也照样作废
+    private func dropStaleDeep() {
+        for at in Array(deepTokenByAt.keys) where questionMovedOn(at: at) {
+            dropDeep(at: at)
+        }
+    }
+
+    private func dropDeep(at: Date) {
+        guard deepTokenByAt[at] != nil else { return }
+        let anglesOnly = deepByAt[at]?.refreshing == true
+        deepTokenByAt[at] = nil
+        deepTasks[at]?.cancel()
+        deepTasks[at] = nil
+        if anglesOnly {
+            deepByAt[at]?.refreshing = false
+        } else {
+            deepByAt[at]?.status = .stale
+        }
+        appendLog(event: "deep_stale(only=\(anglesOnly ? 1 : 0))")
+    }
+
+    private func finishDeep(at: Date, token: Int, text: String, anglesOnly: Bool, avoid: [String], t0: Date) {
+        guard deepTokenByAt[at] == token else { return }
+        // 结果回来时再查一次：这期间老师换了题，旧题的深想不再推到答案页（不管当前显示哪一页）
+        if questionMovedOn(at: at) {
+            dropDeep(at: at)
+            return
+        }
+        deepTokenByAt[at] = nil
+        deepTasks[at] = nil
+        let parsed = parseDeep(text)
+        var state = deepByAt[at] ?? DeepState(status: .done)
+        if anglesOnly {
+            state.refreshing = false
+            if parsed.angles.isEmpty {
+                showToast("暂时没有新的角度")
+            } else {
+                state.result.angles = parsed.angles
+                state.avoid = avoid
+            }
+        } else {
+            state.status = .done
+            state.result = parsed
+        }
+        deepByAt[at] = state
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        appendLog(event: "deep_ok(angles=\(parsed.angles.count),fix=\(parsed.fix.isEmpty ? 0 : 1),only=\(anglesOnly ? 1 : 0),ms=\(ms))")
+    }
+
+    private func failDeep(at: Date, token: Int, anglesOnly: Bool, t0: Date, why: String = "err") {
+        guard deepTokenByAt[at] == token else { return }
+        deepTokenByAt[at] = nil
+        deepTasks[at] = nil
+        if anglesOnly {
+            deepByAt[at]?.refreshing = false
+            showToast("暂时没换出新角度")
+        } else {
+            deepByAt[at]?.status = .failed
+        }
+        appendLog(event: "deep_\(why)(only=\(anglesOnly ? 1 : 0),ms=\(Int(Date().timeIntervalSince(t0) * 1000)))")
+    }
+
+    private func makeDeepBody(sheet: ActiveSheet) -> AskBody? {
+        // 只用快答发出时冻结的那份字幕和坐标；找不到就不深想（不拿此刻的字幕拼旧快答）
+        guard let answer = answerBodyByAt[sheet.at] else { return nil }
+        return AskBody.deep(
+            subject: answer.subject,
+            front: answer.front ?? "",
+            tail: answer.tail ?? "",
+            draft: QAItem(q: sheet.answer.question, a: sheet.answer.answer),
+            notesHash: answer.notesHash,
+            notes: answer.notes,
+            recent: answer.recent,
+            outline: answer.outline,
+            prevOutline: previousOutlineText(),
+            focus: answer.focus
+        )
+    }
+
+    /// 同一门课上一节的提纲（14 天内、录音不少于 15 分钟）
+    private func previousOutlineText() -> String? {
+        guard let current = session, let prev = previousLesson(historySessions, before: current),
+              let text = prev.outline?.text, !text.isEmpty else { return nil }
+        return text
+    }
+
+    // MARK: 换题
+
+    private func noteSheetQuestion(_ sheet: ActiveSheet) {
+        guard !sheet.isHistory, sheet.kind == .answer, sheetQuestions[sheet.at] == nil else { return }
+        // 不再记整个字幕索引：哪些句子“看过”只按这份答案实际发出的非空证据算（answerEvidenceByAt），
+        // 空占位、超出请求窗口或被裁掉的句子都不算看过（Astra 四审 F06）
+        sheetQuestions[sheet.at] = (episode.current?.key, episode.current?.text, episode.corrections, [:])
+    }
+
+    /// 这份答案的请求里确实带着这句、且当时有正文
+    private func answerUsed(_ at: Date, key: String) -> Bool {
+        if let text = answerEvidenceByAt[at]?[key], !text.isEmpty { return true }
+        return false
+    }
+
+    /// 答案用过的字幕被修订：数字、否定、限制变了，或撤回，这份答案作废。只补标点、补完后半句不算
+    private func noteAnswerRevision(key: String, text: String, excluded: Bool) {
+        for (at, evidence) in answerEvidenceByAt {
+            guard let old = evidence[key], !invalidatedAnswers.contains(at) else { continue }
+            // 和当时送出的原文比（原文不改写）：只补标点、接着说完才算同一题
+            if excluded || PreValidity.revisionChangesQuestion(old: old, new: text) {
+                // 这一句本身是明确更正才算“已计过的更正”，之后同一句的中间帧不再重新计时
+                markInvalid(at, key: !excluded && PreValidity.isCorrectionCue(text) ? key : nil)
+            }
+        }
+    }
+
+    /// 这份答案对应的题已经不是老师当前的题：换了新题（编号不同，或同一句改了说法、数值），
+    /// 或者老师更正、加了限制让原题作废，或答案用过的字幕被改了数值。超时过期不算
+    private func questionMovedOn(_ sheet: ActiveSheet) -> Bool {
+        guard !sheet.isHistory, sheet.kind == .answer else { return false }
+        return questionMovedOn(at: sheet.at)
+    }
+
+    /// 按出题时刻判断，不依赖当前显示的是哪一页（旧答案的深想也能单独作废）
+    private func questionMovedOn(at: Date) -> Bool {
+        if invalidatedAnswers.contains(at) { return true }
+        guard let rec = sheetQuestions[at] else { return false }
+        if episode.corrections > rec.corrections { return true }
+        guard let cur = episode.current, !cur.text.isEmpty else { return false }
+        if let key = rec.key {
+            return cur.key != key || PreValidity.compact(cur.text) != PreValidity.compact(rec.text ?? "")
+        }
+        // 出答案时还没识别出题目：快答看过的句子后来成了题不算（那就是这道题），之后新出现的句子成题才算换题。
+        // 看过的句子改了数值等由 noteAnswerRevision 判
+        return !answerUsed(at, key: cur.key)
+    }
+
+    /// 答案页顶部唯一提示里来自题目的那几种（优先级：点名新题 > 换题 / 改题）
+    enum SheetNotice: Equatable {
+        /// 答案页开着时又确认点到你，题目已经变了
+        case call(String)
+        /// 老师换了新题（没点你）
+        case newQuestion(String)
+        /// 老师改了题，新题还没听清；since 是这次改题的时刻（再次改题重新计时）
+        case retitled(since: Date)
+    }
+
+    /// 演示截图用
+    var demoNotice: SheetNotice?
+    /// 演示截图用：假装已经滑过快答、修正在上方
+    var demoFixAbove = false
+
+    var sheetNotice: SheetNotice? {
+        if let demoNotice { return demoNotice }
+        if let demoNewQuestion { return .newQuestion(demoNewQuestion) }
+        // 生成中也立刻提示和压暗（切换时先停掉旧题的生成）
+        guard modal == .answer, let sheet = activeSheet, !sheet.isHistory, sheet.kind == .answer,
+              questionMovedOn(sheet) else { return nil }
+        if let cur = episode.current, !cur.text.isEmpty {
+            // 点名时新题还没听清（key 空）的，听清后也按点名提示
+            if let call = callWhileOpen, call.sheetAt == sheet.at, call.key == cur.key || call.key.isEmpty {
+                return .call(cur.text)
+            }
+            return .newQuestion(cur.text)
+        }
+        return .retitled(since: retitleByAt[sheet.at]?.at ?? sheet.at)
+    }
+
+    /// 答案页开着时老师问了新问题：返回新问题原文（点名或换题）
+    var newQuestionWhileOpen: String? {
+        switch sheetNotice {
+        case .call(let q), .newQuestion(let q): return q
+        default: return nil
+        }
+    }
+
+    /// 这份答案已经不是老师当前的题：压暗正文、不给「重新回答」「多听 1 分钟」
+    var sheetMovedOn: Bool { sheetNotice != nil }
+
+    /// 切到新问题：按老师最新的话回答。新题已经备好答案就直接接管，不另发请求；
+    /// 是被点名的新题就按点名答（接着跑深想）
+    func switchToNewQuestion() {
+        let notice = sheetNotice
+        demoNewQuestion = nil
+        demoNotice = nil
+        let call = callWhileOpen
+        callWhileOpen = nil
+        if isAsking { cancelActiveAsk() }
+        if case .call = notice, let call {
+            ask(more: 0, why: "换题", fresh: false, callName: call.name, playHaptic: false)
+        } else {
+            ask(more: 0, why: "换题", fresh: false)
+        }
+    }
+
+    /// 老师改了题、新题还没听清，等 5 秒后点「重答」：用点下那一刻的字幕重新回答
+    func reanswerAfterRetitle() {
+        demoNotice = nil
+        // 只清正在重答的这份的计时，别的答案（比如被顶掉的未读页）各自照计
+        if let at = activeSheet?.at { retitleByAt[at] = nil }
+        // 改题期间被点名（新题还没听清）：这次重答就是答那次点名，消费掉，以后别的题不再绑定它
+        let call = livePendingCall
+        callWhileOpen = nil
+        if isAsking { cancelActiveAsk() }
+        ask(more: 0, why: "老师改题", fresh: true, callName: call?.name, playHaptic: false)
+    }
+
+    /// 答案页开着时又确认点名（A2）：不换页、不抢走正在念的答案。
+    /// 题目没变：不重答、不收费，只震一次（几秒内不重复震）；只是提前备答预览的就地转成点名答案并补跑一次深想。
+    /// 题目变了：后台只备快答，顶部出蓝条，点切换才答（才跑深想）。返回 true 表示已处理
+    /// 前台答案页开着同一题的答案，且这份答案在生成中或已经明确成功：点名可以在原页处理
+    private var callCanBeHandledInPlace: Bool {
+        guard UIApplication.shared.applicationState != .background, modal == .answer else { return false }
+        return currentSheetAnswersQuestion
+    }
+
+    /// 当前这份答案就是老师现在这道题（同一题目版本），且在生成中或已经明确成功：
+    /// 点名、主按钮、提醒、预览都直接接管它，不另发请求（F10）
+    private var currentSheetAnswersQuestion: Bool {
+        guard let sheet = activeSheet, !sheet.isHistory, sheet.kind == .answer, !sheet.isError,
+              !questionMovedOn(sheet) else { return false }
+        return (isAsking && sheet.isStreaming) || sheet.complete
+    }
+
+    /// 把当前这份答案就地升级成点名答案：记名、补跑深想（只一次），不重答
+    private func upgradeSheetToCall(name: String) {
+        guard let sheet = activeSheet else { return }
+        callNameByAt[sheet.at] = name
+        if !sheet.isNameCall { activeSheet?.isNameCall = true }
+        // 升级成点名：意图一起改，之后失败重试也按点名（深想、记名）
+        activeSheet?.allowDeep = true
+        activeSheet?.callName = name
+        markCalled(at: sheet.at, name: name)
+        if isAsking {
+            // 还在出的快答（含正在生成的备答）不打断：出完且成功才深想，出错则不深想
+            askDeep = true
+            askKind = .rollcall
+        } else if let latest = activeSheet {
+            maybeStartDeep(latest)
+        }
+    }
+
+    private func handleCallWhileOpen(hit: String) -> Bool {
+        guard modal == .answer, let sheet = activeSheet, !sheet.isHistory, sheet.kind == .answer, !sheet.isError
+        else { return false }
+        if !questionMovedOn(sheet) {
+            // 已取消、半截的页不算可用答案：照常点名作答
+            guard callCanBeHandledInPlace else { return false }
+            let now = Date()
+            if callHapticEnabled && now.timeIntervalSince(lastCallHapticAt) >= 4 {
+                Haptics.warning()
+            }
+            lastCallHapticAt = now
+            // 记成点名答案（同一条记录，不另记一次问答）
+            upgradeSheetToCall(name: hit)
+            appendLog(event: "call_same(at_ms=\(nowMs()))")
+            return true
+        }
+        guard let cur = episode.current, !cur.text.isEmpty else {
+            // 老师改了题、新题还没听清：琥珀条照常，第一次听清新题时绑定
+            callWhileOpen = (hit, "", sheet.at, Date())
+            return true
+        }
+        if callHapticEnabled { Haptics.warning() }
+        lastCallHapticAt = Date()
+        callWhileOpen = (hit, cur.key, sheet.at, Date())
+        if preJob?.questionKey != cur.key || preJob?.error != nil {
+            _ = startPre(key: cur.key, sentence: cur.text, allowWhileAsking: true)
+        }
+        appendLog(event: "call_new(at_ms=\(nowMs()))")
+        return true
+    }
+
+    /// 已记下的那条问答补上点名
+    private func markCalled(at: Date, name: String) {
+        guard var s = session, let i = s.marks.lastIndex(where: { $0.at == at && $0.kind == "answer" }),
+              (s.marks[i].name ?? "").isEmpty else { return }
+        s.marks[i].name = name
+        session = s
+        store.save(s)
+    }
+
+    /// 答案页开着时被点了新题，学生先关了页、再点课堂里的点名提醒：接管后台备好的新题，不另发请求
+    /// 主按钮、预览卡、点名提醒、切换都先走这里：已有同一题目版本的答案就直接展示或就地升级成点名，
+    /// 只有确实没有可用任务才提交（有备答就接管）（F10）
+    func answerPendingCall() -> Bool {
+        guard let call = livePendingCall, episode.current?.text.isEmpty == false else { return false }
+        callWhileOpen = nil
+        if currentSheetAnswersQuestion {
+            upgradeSheetToCall(name: call.name)
+            modal = .answer
+            appendLog(event: "call_takeover(at_ms=\(nowMs()))")
+            return true
+        }
+        if isAsking { cancelActiveAsk() }
+        modal = .answer
+        ask(more: 0, why: "换题", fresh: false, callName: call.name, playHaptic: false)
+        return true
+    }
+
+    /// 点名时新题还没听清、还在等（空键未超时）
+    var pendingCallWaitingQuestion: Bool {
+        guard let call = livePendingCall else { return false }
+        return call.key.isEmpty || (episode.current?.text.isEmpty ?? true)
+    }
+
+    /// 待切换的点名新题的准备情况（点名提醒条用）
+    var pendingCallState: RollcallAnswerState? {
+        guard let call = livePendingCall else { return nil }
+        // 点名时新题还没听清（空键、未超时）：明确是等待态，不拿无关旧答案的就绪状态兜底（B03）
+        guard !call.key.isEmpty, let cur = episode.current, !cur.text.isEmpty else { return .preparing }
+        guard let job = preJob, job.questionKey == cur.key else { return .preparing }
+        if job.error != nil { return .failed }
+        return job.done ? .ready : .preparing
+    }
+
+    /// 答案作废：记下作废时刻，以及引起作废的明确更正句（改题计时的起点，视图读取时不生成时间）。
+    /// 换链撤回、拍屏失效等没有具体字幕的，keys 为空；之后老师明确更正是另一个事件，重新计时（F07）
+    private func markInvalid(_ at: Date, key: String? = nil) {
+        guard invalidatedAnswers.insert(at).inserted else { return }
+        if retitleByAt[at] == nil { retitleByAt[at] = (Date(), episode.corrections, key.map { [$0] } ?? []) }
+    }
+
+    /// 改题计时：按答案和“这次改题”的事件记，不管当前显示哪一页（看旧课、刚讲了啥时也照记）。
+    /// 同一字幕的中间帧去重；另一句明确更正重新计时；听清新题就清掉。影片、音乐等排除的句子不算更正
+    private func noteRetitle(key: String, text: String, excluded: Bool) {
+        let cue = !excluded && !text.isEmpty && PreValidity.isCorrectionCue(text)
+        for (at, rec) in sheetQuestions {
+            // 没有当前题可作废（比如重答后），答案出来后的新句子里又说“说错了、改一下”：这份答案作废
+            if cue, episode.current == nil, rec.key == nil, !answerUsed(at, key: key) {
+                markInvalid(at, key: key)
+            }
+            guard questionMovedOn(at: at), episode.current?.text.isEmpty ?? true else {
+                if retitleByAt[at] != nil { retitleByAt[at] = nil }
+                continue
+            }
+            if let r = retitleByAt[at], r.corrections == episode.corrections {
+                if cue, !r.keys.contains(key) {
+                    // 第 0 秒“刚才说错了”（或换链撤回、没有具体句子），第 4 秒又“我再更正一下”：
+                    // 是另一个事件，从第二次重新计 5 秒；同一句的中间帧不重计
+                    retitleByAt[at] = (Date(), r.corrections, r.keys.union([key]))
+                }
+            } else {
+                // keys 只记已经算过一次“明确更正”的句子：普通句子的中间帧不占位，
+                // 否则同一句后来说出“刚才说错了”就不会重新计时
+                retitleByAt[at] = (Date(), episode.corrections, cue ? [key] : [])
+            }
+        }
+    }
+
+    /// 点名时新题还没听清：第一次听清就绑定到那道题，以后普通换题不再显示“又点到你”
+    private func bindPendingCall() {
+        guard let call = callWhileOpen, call.key.isEmpty, let cur = episode.current, !cur.text.isEmpty else { return }
+        guard Date().timeIntervalSince(call.at) < Self.pendingCallBindSec else {
+            callWhileOpen = nil
+            return
+        }
+        callWhileOpen = (call.name, cur.key, call.sheetAt, call.at)
+    }
+
+    /// 还有效的待处理点名：题目已绑定且就是当前题；空键的还在等新题、没超时
+    private var livePendingCall: (name: String, key: String, sheetAt: Date, at: Date)? {
+        guard let call = callWhileOpen else { return nil }
+        if call.key.isEmpty { return Date().timeIntervalSince(call.at) < Self.pendingCallBindSec ? call : nil }
+        guard let cur = episode.current, !cur.text.isEmpty, call.key == cur.key else { return nil }
+        return call
+    }
+
     // MARK: - 滚动提纲（每 3 分钟）
+
+    /// 正在生成的提纲请求：下课时交给课末补记接着用
+    struct OutlineFlight {
+        let sessionId: String
+        let old: SessionOutline?
+        /// 实际发出的那几句（正文快照）
+        let batch: OutlineBatch
+        /// 顺带发出的更正
+        let fixes: [OutlineFix]
+        /// 模型输出；失败、中断、没正常结束都是空
+        let fetch: Task<String, Never>
+    }
+    private var outlineFlight: OutlineFlight?
+
+    struct FinalOutlineJob {
+        let sessionId: String
+        let subject: String
+        let old: SessionOutline?
+        /// 下课那一刻还没整理的句子；最后一句还没定稿也算进去
+        let pending: [String: OutlineLine]
+        /// 下课那一刻还有效的定稿待整理（不含补进来的未定稿末句）：在途那次提纲按它校验，
+        /// 退回中间稿的句子即使正文一样也不能让旧结果通过
+        let finPending: [String: OutlineLine]
+        /// 要不要启动补记任务（接在途结果，或允许新发且有东西可补）。不能也照样把剩余正文和未完成标记存下
+        let canFetch: Bool
+        /// 允许新发补记请求：中转支持提纲，且下课时没有明确离线（B06）。在途那次的结果不受它限制
+        let allowNew: Bool
+        /// 本节流水有缺口、按字幕补过：提纲一直标“部分未整理”（F12）
+        let gapped: Bool
+        /// 还没改进提纲的更正：补记请求顺带；补完还剩着就在提纲页总体提示
+        let fixes: [OutlineFix]
+        let latestMergedAtMs: Int64?
+        let t0Ms: Int64
+        let focus: Bool
+        let flight: OutlineFlight?
+        let url: String
+        let pass: String
+    }
+
+    /// 下课前取下还没并进提纲的字幕；正在生成的那次提纲一并交过去。什么新内容都没有就不补
+    private func finalOutlineJob(flight: OutlineFlight?) -> FinalOutlineJob? {
+        guard let s = session else { return nil }
+        let old = s.outline
+        // 能不能联网补记另算；离线恢复后直接下课也要先把剩余正文存下（网络请求 0 次）
+        let usable = health.outline ? flight.flatMap { $0.sessionId == s.id && Self.sameOutlineBody($0.old, old) ? $0 : nil } : nil
+        // 支持提纲不等于当前联网：下课前明确收到离线就不新发，只存本地快照（B06）
+        let allowNew = health.outline && linkState != .offline
+        let t0Ms = Int64((s.startedAt.timeIntervalSince1970 * 1000).rounded())
+        var pending = outlinePending
+        for (key, index) in sentenceIndexByKey where sentences.indices.contains(index) && !outlineMerged.contains(key) {
+            let line = sentences[index]
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 退回中间稿的分片句：只补还没发过的部分，不把已并入的前缀再发一遍（F13）
+            let rest = outlineRemaining(key: key, text: text)
+            if !line.fin, !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, pending[key] == nil {
+                pending[key] = OutlineLine(key: key, seq: line.seq, atMs: line.atMs, text: rest, movie: line.movie)
+            }
+        }
+        // 短结论也补：按去掉前缀后的字数算，不受分钟数字位数影响
+        let rest = outlineBatch(pending: Array(pending.values), t0Ms: t0Ms, newestFirst: false)
+        guard usable != nil || !pending.isEmpty else { return nil }
+        return FinalOutlineJob(sessionId: s.id, subject: s.title, old: old, pending: pending, finPending: outlinePending,
+                               canFetch: usable != nil || (allowNew && rest.content >= 1),
+                               allowNew: allowNew, gapped: outlineGapped, fixes: outlineFixList ?? [],
+                               latestMergedAtMs: outlineLatestMergedAtMs, t0Ms: t0Ms,
+                               focus: textFocusEnabled, flight: usable, url: settings.url, pass: settings.pass)
+    }
+
+    /// 课末补记的提纲状态：剩下的正文随提纲一起存。done=false 是还在补（有剩余就标“部分未整理”，
+    /// 中途退出也看得到）；done=true 是补完或放弃，剩不到 2 个字就不标
+    static func finalOutlineSnapshot(outline: SessionOutline?, pending: [String: OutlineLine], done: Bool,
+                                     gapped: Bool = false, fixes: [OutlineFix] = []) -> SessionOutline? {
+        let left = pending.values.sorted { ($0.atMs, $0.seq) < ($1.atMs, $1.seq) }
+        // 剩一个有意义的字也算没整理完；只有单独的语气词（嗯、啊、哦）不算
+        let content = left.reduce(0) { $0 + outlineMeaningful($1.text) }
+        // 流水缺口按字幕补过的：补完也不能声称完整
+        let partial = gapped || (done ? content >= 1 : !left.isEmpty)
+        if var o = outline {
+            o.pending = left.isEmpty ? nil : left
+            o.partial = partial ? true : nil
+            o.fixes = fixes.isEmpty ? nil : fixes
+            return o
+        }
+        // 一份提纲都没出来：也记下没整理的内容
+        return partial ? SessionOutline(text: "", at: Date(timeIntervalSince1970: 0), upto: 0,
+                                        pending: left, partial: true) : nil
+    }
+
+    /// 下课后补最后一段提纲：先等正在生成的那次，再按时间顺序把剩下的分批补上（最多 3 次）。
+    /// 发出后又被修订的句子使整份结果作废。每批成功就写盘（剩余正文和未完成标记一起），中途退出不丢进度；
+    /// 补不完、失败就留着待整理并标“部分未整理”。只改本机这节课的提纲；期间提纲被别处改过就放弃
+    private func runFinalOutline(_ job: FinalOutlineJob, onDisk: SessionOutline?) {
+        Task { [weak self] in
+            guard let self else { return }
+            var outline = job.old
+            var pending = job.pending
+            var latest = job.latestMergedAtMs
+            var disk = onDisk
+            var fixes = job.fixes
+            func dropSent(_ sent: [OutlineFix]) { fixes.removeAll { sent.contains($0) } }
+            func persist(done: Bool) -> Bool {
+                let next = Self.finalOutlineSnapshot(outline: outline, pending: pending, done: done, gapped: job.gapped,
+                                                     fixes: fixes)
+                guard next != disk else { return true }
+                guard var saved = self.store.loadAll().first(where: { $0.id == job.sessionId }),
+                      saved.ended, saved.outline == disk
+                else { return false }
+                saved.outline = next
+                guard self.store.save(saved) else { return false }
+                disk = next
+                self.reloadHistory()
+                return true
+            }
+            func commit(_ batch: OutlineBatch, _ text: String, against: [String: OutlineLine]? = nil) -> Bool {
+                guard outlineBatchValid(pending: against ?? pending, sent: batch) else { return false }
+                for line in outlineCommit(pending: &pending, sent: batch) {
+                    latest = max(latest ?? line.atMs, line.atMs)
+                }
+                let upto = max(outline?.upto ?? 0, batch.lines.map(\.seq).max() ?? 0)
+                outline = SessionOutline(text: text, at: Date(), upto: upto, latestMergedAtMs: latest)
+                return true
+            }
+            if let flight = job.flight {
+                let out = await flight.fetch.value
+                if !out.isEmpty, let parsed = parseOutline(out), commit(flight.batch, parsed.text, against: job.finPending) {
+                    dropSent(flight.fixes)
+                    guard persist(done: false) else { return }
+                }
+            }
+            for _ in 0..<(job.allowNew ? 3 : 0) {
+                // 更正顺带在补记请求里（只剩更正、没有新字幕时不为它单独发）
+                let sendFixes = Array(fixes.prefix(20))
+                let fixText = outlineFixText(sendFixes, t0Ms: job.t0Ms)
+                let batch = outlineBatch(pending: Array(pending.values), t0Ms: job.t0Ms, newestFirst: false,
+                                         latestMergedAtMs: latest,
+                                         maxChars: ClassroomConstants.outlineFeedMaxChars
+                                             - (fixText.isEmpty ? 0 : fixText.unicodeScalars.count + 1))
+                guard !batch.lines.isEmpty, batch.content >= 1 else { break }
+                let body = AskBody.outline(subject: job.subject, oldOutline: outline?.text ?? "",
+                                           tail: fixText.isEmpty ? batch.text : fixText + "\n" + batch.text,
+                                           movie: batch.movie, focus: job.focus ? [:] : nil)
+                guard let out = await self.fetchOutline(body, url: job.url, pass: job.pass),
+                      let parsed = parseOutline(out), commit(batch, parsed.text) else { break }
+                dropSent(sendFixes)
+                guard persist(done: false) else { return }
+            }
+            _ = persist(done: true)
+        }
+    }
+
+    /// 要一次提纲。出错、中断、没收到结束标记都算失败，不用半截提纲覆盖旧的
+    private func fetchOutline(_ body: AskBody, url: String, pass: String) async -> String? {
+        var out = ""
+        var ended = false
+        var failed = false
+        do {
+            try await askClient.streamAsk(baseURL: url, pass: pass, body: body) { ev in
+                switch ev {
+                case .delta(let piece):
+                    await MainActor.run { out += piece }
+                case .done:
+                    await MainActor.run { ended = true }
+                case .error:
+                    await MainActor.run { failed = true }
+                default:
+                    break
+                }
+            }
+        } catch {
+            return nil
+        }
+        return ended && !failed && !out.isEmpty ? out : nil
+    }
 
     private func runOutlineIfNeeded() {
         guard isRunning, !isPaused, outlineTask == nil, health.outline, let s = session else { return }
         let old = s.outline
         let t0Ms = Int64((s.startedAt.timeIntervalSince1970 * 1000).rounded())
-        let feed = outlineFeed(sentences: sentences, upto: old?.upto ?? 0, t0Ms: t0Ms, maxChars: ClassroomConstants.outlineFeedMaxChars)
-        guard feed.text.count >= 40 else { return }
+        // 上课中优先最新：超长时最早的几句留在待整理里，下课再按时间补
+        let fixes = outlineFixesToSend()
+        let fixText = outlineFixText(fixes, t0Ms: t0Ms)
+        let batch = outlineBatch(pending: Array(outlinePending.values), t0Ms: t0Ms, newestFirst: true,
+                                 latestMergedAtMs: outlineLatestMergedAtMs,
+                                 maxChars: ClassroomConstants.outlineFeedMaxChars
+                                     - (fixText.isEmpty ? 0 : fixText.unicodeScalars.count + 1))
+        // 门槛按正文字数（不含插补说明、前缀、换行），传输预算仍按完整标量算（B05）
+        // 原来按含前缀的 40 字；一句 “[12] ” 前缀约 5 字、标点约一成，正文 30 字与原灵敏度相当
+        guard batch.content >= 30 else { return }
 
         // 相同输入最多在下个周期重试一次。新字幕或修订后的定稿可重新合并。
-        let retry = lastOutlineAttempt?.feed == feed
+        let retry = lastOutlineAttempt?.feed == batch
         if retry && lastOutlineAttempt?.retried == true { return }
-        lastOutlineAttempt = (feed, retry)
+        lastOutlineAttempt = (batch, retry)
         let sessionId = s.id
         let body = AskBody.outline(
             subject: s.title,
             oldOutline: old?.text ?? "",
-            tail: feed.text,
-            movie: feed.movie,
+            // 更正只顺带在本来就要发的请求里（门槛按新字幕算），不为它单独多发
+            tail: fixText.isEmpty ? batch.text : fixText + "\n" + batch.text,
+            movie: batch.movie,
             focus: textFocusEnabled ? [:] : nil
         )
 
+        let url = settings.url, pass = settings.pass
+        let fetch = Task { [weak self] () -> String in
+            guard let self else { return "" }
+            return await self.fetchOutline(body, url: url, pass: pass) ?? ""
+        }
+        outlineFlight = OutlineFlight(sessionId: sessionId, old: old, batch: batch, fixes: fixes, fetch: fetch)
         outlineTask = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
             // 暂停或换课同步清除任务。旧请求的收尾不能清除继续上课后的新请求。
-            defer { if !Task.isCancelled { self.outlineTask = nil } }
-            var out = ""
-            do {
-                try await self.askClient.streamAsk(baseURL: self.settings.url, pass: self.settings.pass, body: body) { ev in
-                    switch ev {
-                    case .delta(let piece):
-                        await MainActor.run { out += piece }
-                    case .error:
-                        await MainActor.run { out = "" }
-                    default:
-                        break
-                    }
-                }
-                guard !Task.isCancelled, self.isRunning, !self.isPaused, !out.isEmpty,
-                      let parsed = parseOutline(out),
-                      var current = self.session,
-                      current.id == sessionId, current.outline == old,
-                      outlineFeed(sentences: self.sentences.filter { $0.seq <= feed.upto },
-                                  upto: old?.upto ?? 0, t0Ms: t0Ms) == feed
-                else { return }
-                if old?.text != parsed.text { self.dropPre() }
-                current.outline = SessionOutline(text: parsed.text, at: Date(), upto: feed.upto)
+            defer { if !Task.isCancelled { self.outlineTask = nil; self.outlineFlight = nil } }
+            // 取消这个任务不会取消 fetch：下课时请求交给课末补记；暂停时另行取消 fetch
+            let out = await fetch.value
+            // 失败时保留旧提纲和待整理的字幕，由下一个周期决定是否重试。
+            // 发出后被修订、撤回的句子不记为已整理（commitOutline 按正文核对），下一批再并
+            guard !Task.isCancelled, self.isRunning, !self.isPaused, !out.isEmpty,
+                  let parsed = parseOutline(out),
+                  var current = self.session,
+                  current.id == sessionId, Self.sameOutlineBody(current.outline, old)
+            else { return }
+            // 发出的句子有被撤回、改写或退回中间稿的：整份提纲是按旧输入写的，不写入、不推进 upto，
+            // 保留上一份有效提纲和待整理，下个周期按新正文重来
+            guard outlineBatchValid(pending: self.outlinePending, sent: batch) else {
                 self.lastOutlineAttempt = nil
-                self.session = current
-                self.updateNowTopic(from: parsed.text)
-                self.store.save(current)
-            } catch {
-                // 保留旧提纲和未合并字幕，由下一个周期决定是否重试。
+                return
             }
+            // 先在副本上试算，正文、剩余待整理、流水序号一起存盘；存不上就退回原状、下个周期再试，不记“已整理”
+            let snap = (self.outlinePending, self.outlineMerged, self.outlineLatestMergedAtMs, self.outlinePartialOf)
+            let fixSnap = (self.outlineFixes, self.outlineMergedText)
+            let entries = self.commitOutline(batch)
+            self.commitOutlineFixes(fixes)
+            let upto = max(old?.upto ?? 0, batch.lines.map(\.seq).max() ?? 0)
+            let left = self.outlinePending.values.sorted { ($0.atMs, $0.seq) < ($1.atMs, $1.seq) }
+            current.outline = SessionOutline(text: parsed.text, at: Date(), upto: upto, pending: left,
+                                             partial: self.outlineGapped ? true : nil,
+                                             journalSeq: self.outlineJournalSeq,
+                                             latestMergedAtMs: self.outlineLatestMergedAtMs,
+                                             fixes: self.outlineFixList)
+            guard self.store.save(current) else {
+                (self.outlinePending, self.outlineMerged, self.outlineLatestMergedAtMs, self.outlinePartialOf) = snap
+                (self.outlineFixes, self.outlineMergedText) = fixSnap
+                self.lastOutlineAttempt = nil
+                self.appendLog(event: "outline_save_failed")
+                return
+            }
+            if old?.text != parsed.text { self.dropPre() }
+            self.lastOutlineAttempt = nil
+            self.session = current
+            self.updateNowTopic(from: parsed.text)
+            // 快照已含这次结果；流水在快照序号之后，重放时只是重复删除，不会漏
+            self.journalOutline(entries)
         }
     }
 
@@ -2596,7 +3825,7 @@ final class ClassController: ObservableObject {
         let anchor = episode.current.flatMap { $0.evidence[$0.key] }
         var latest: TranscriptSentence?
         if let index = sentences.lastIndex(where: { !$0.text.isEmpty }),
-           sentenceIndexByKey.contains(where: { $0.value == index && $0.key.hasPrefix("\(captureEpoch):\(nameGeneration):") }) {
+           sentenceIndexByKey.contains(where: { $0.value == index && $0.key.hasPrefix(captionPrefix(gen: nameGeneration)) }) {
             let line = sentences[index]
             if line.fin, !line.movie, !line.suspectedMusic, !line.suspectedAside, (0...30_000).contains(atMs - line.atMs),
                let start = session?.parts.last?.startedAt,
@@ -2609,15 +3838,17 @@ final class ClassController: ObservableObject {
         return (anchor, latest?.text, latest?.seq)
     }
 
-    private func photoIsCurrent(_ photo: PreparedPhoto) -> Bool {
-        photo.created.duration(to: ContinuousClock().now) < .seconds(600) &&
-            photo.policy.usable(in: photoScope, now: Date(), question: episode.current?.key)
+    private func photoIsCurrent(_ photo: PreparedPhoto) -> Bool { photoUnusable(photo) == nil }
+
+    private func photoUnusable(_ photo: PreparedPhoto) -> AnswerPhotoPolicy.Unusable? {
+        guard photo.created.duration(to: ContinuousClock().now) < .seconds(600) else { return .expired }
+        return photo.policy.unusableReason(in: photoScope, now: Date(), question: episode.current?.key)
     }
 
     private func validPhoto(for use: PhotoUse) -> PreparedPhoto? {
         guard let photo = answerPhoto, photo.id == use.id else { return nil }
         guard photoIsCurrent(photo) else {
-            discardAnswerPhoto()
+            discardAnswerPhoto(questionChanged: photoUnusable(photo) == .question)
             return nil
         }
         return photo
@@ -2625,7 +3856,7 @@ final class ClassController: ObservableObject {
 
     private func bindAnswerPhoto(atMs: Int64, used: Set<Int>, evidence: PreValidity) -> PhotoUse? {
         guard let photo = answerPhoto else { return nil }
-        guard photoIsCurrent(photo) else { discardAnswerPhoto(); return nil }
+        guard photoIsCurrent(photo) else { discardAnswerPhoto(questionChanged: photoUnusable(photo) == .question); return nil }
         guard let cue = screenReference(atMs: atMs) else { return nil }
         let latest = cue.seq.flatMap { used.contains($0) ? cue.latest : nil }
         guard photo.policy.bind(in: photoScope, now: Date(), question: episode.current?.key,
@@ -2635,7 +3866,9 @@ final class ClassController: ObservableObject {
     }
 
     /// 只撤销带这张图的请求，不删除课程原件和既有问答，也不自动重发。
-    private func discardAnswerPhoto() {
+    /// questionChanged：老师改了题让照片失效（走改题等待或切题）；否则是过期、撤权（提示重拍或按原字幕重试）。
+    /// 撤图和取消发图任务立即执行；在出的答案原地标明，保留答案身份、已收到的文字、题目记录和冻结请求
+    private func discardAnswerPhoto(questionChanged: Bool = false) {
         guard let photo = answerPhoto else { return }
         answerPhoto = nil
         photo.encoding.cancel()
@@ -2646,15 +3879,28 @@ final class ClassController: ObservableObject {
         pendingAnswerAt = nil
         roundPreview = nil
         if isAsking {
+            let at = activeSheet?.at
             cancelActiveAsk()
             chain = []
-            activeSheet = ActiveSheet(kind: .answer, status: "拍屏已失效，可重新提问", isError: true)
+            if questionChanged, let at { markInvalid(at) }
+            let noText = activeSheet?.answer.answer.isEmpty ?? true
+            if noText {
+                activeSheet?.isError = true
+            } else {
+                // 已收到半截：保留文字，明确标“中断，未完成”，不能看起来像完整答案，也不能被播报
+                activeSheet?.unfinished = true
+                activeSheet?.interrupted = true
+            }
+            activeSheet?.status = questionChanged ? (noText ? "题目已变更，请重新提问" : "题目已变更 · 中断，未完成")
+                                                  : (noText ? "拍屏已失效，可重拍后再问，或按原字幕重试"
+                                                            : "拍屏已失效 · 中断，未完成")
         }
     }
 
     private func makeAnswerBody(more: Int, pre: Bool) -> AskBody {
         let atMs = nowMs()
         let (body, used) = answerRequest(more: more, pre: pre, atMs: atMs)
+        lastAnswerTexts = usedTexts(used)
         activePhotoUse = nil
         if askKind == .rollcall || answerPhoto != nil {
             let evidence = evidenceSnapshot(used, key: "", text: "")
@@ -2688,6 +3934,11 @@ final class ClassController: ObservableObject {
             ? notesSync.fallbackPickedNotes(for: subject, query: ContextHints.notesQuery(front: tx.front, tail: tx.tail, focus: tx.focus))
             : ""
         let ol = health.outline ? session?.outline?.text : nil
+        // 跨节：老师提到上节课、对比两段，或上一节末尾放过片，快答才带一小段上一节提纲
+        let prevText = previousOutlineText() ?? ""
+        let clueQuery = (question?.text ?? "") + " " + String(tx.tail.suffix(120))
+        let clue = !prevText.isEmpty && wantsPreviousClue(question: clueQuery, previousOutline: prevText)
+            ? previousClue(prevText) : nil
         let body = AskBody.answer(
             subject: subject,
             front: tx.front,
@@ -2697,7 +3948,8 @@ final class ClassController: ObservableObject {
             recent: formattedRecentRecap(),
             outline: ol,
             pre: pre,
-            focus: tx.focus
+            focus: tx.focus,
+            prevOutline: clue
         )
         return (body, tx.evidenceSeqs)
     }
@@ -2757,8 +4009,17 @@ final class ClassController: ObservableObject {
                 photo.sentPath = b.img == nil ? nil : current.path
             }
             var streamErr: Error?
+            // 所有经这里的请求（快答、备答、锁屏、追问、回顾、深想）都要收到结束事件且中途没有出错事件才算成功：
+            // 中转出错后仍会补发结束事件；半截快答不能记成功、当备答，也不能触发深想。
+            var sawDone = false
+            var upstreamErr: String?
             try await askClient.streamAsk(baseURL: baseURL, pass: pass, body: b) { ev in
                 let failed = await MainActor.run { () -> Bool in
+                    switch ev {
+                    case .done: sawDone = true
+                    case .error(let msg, _, _): if upstreamErr == nil { upstreamErr = msg }
+                    default: break
+                    }
                     if streamErr != nil { return true }
                     if let photo, self.validPhoto(for: photo) == nil {
                         streamErr = CancellationError()
@@ -2777,6 +4038,8 @@ final class ClassController: ObservableObject {
             try Task.checkCancellation()
             if let photo, validPhoto(for: photo) == nil { throw CancellationError() }
             if let streamErr { throw streamErr }
+            if let upstreamErr { throw AskHTTPError(status: 500, message: upstreamErr) }
+            if !sawDone { throw AskHTTPError(status: 0, message: "云端回复中断，稍后再试") }
         }
 
         do {
@@ -2814,6 +4077,7 @@ final class ClassController: ObservableObject {
         line: String? = nil
     ) {
         guard var s = session else { return }
+        let name = name ?? (kind == "answer" ? callNameByAt[t0] : nil)
         let position = s.markPosition(at: t0)
         let image = kind == "answer" ? activePhotoUse?.sentPath : nil
         let mark = Mark(
@@ -2880,6 +4144,16 @@ final class ClassController: ObservableObject {
         preCount = 0
         lastPreAt = .distantPast
         lastOutlineAttempt = nil
+        outlinePending = [:]
+        outlineMerged = []
+        outlineMergedText = [:]
+        outlineFixes = [:]
+        outlineLatestMergedAtMs = nil
+        outlinePartialOf = [:]
+        outlineJournalSeq = 0
+        outlineGapped = false
+        callWhileOpen = nil
+        retitleByAt = [:]
         dropPre()
         cancelGate()
 
@@ -2903,7 +4177,15 @@ final class ClassController: ObservableObject {
         tick.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.isPaused else { return }
             if self.episode.expire(atMs: self.nowMs()) { self.dropPre() }
-            if let photo = self.answerPhoto, !self.photoIsCurrent(photo) { self.discardAnswerPhoto() }
+            if let photo = self.answerPhoto, let reason = self.photoUnusable(photo) {
+                self.discardAnswerPhoto(questionChanged: reason == .question)
+            }
+            // 空键点名等新题超时：作废，并通知界面撤掉对应的点名提醒（B03）
+            if let call = self.callWhileOpen, call.key.isEmpty,
+               Date().timeIntervalSince(call.at) >= Self.pendingCallBindSec {
+                self.callWhileOpen = nil
+                self.expiredCalls += 1
+            }
             if let since = self.calledPreviewAt, Date().timeIntervalSince(since) >= 60 {
                 self.calledPreviewAt = nil
                 self.refreshRoundPreview()

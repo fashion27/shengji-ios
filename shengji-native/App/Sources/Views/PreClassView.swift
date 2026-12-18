@@ -66,10 +66,8 @@ struct PreClassView: View {
                 }
             }
 
-            Section {
-                FinalsEntryRow(controller: controller)
-                    .disabled(starting)
-            }
+            // 期末复习入口先收起（2026-12）：课堂首页只放上课相关内容。
+            // FinalsEntryRow 与期末复习代码、网页端和已有进度都保留，需要时把这一节加回来即可。
         }
         .listStyle(.insetGrouped)
         .navigationTitle("课堂")
@@ -189,34 +187,87 @@ struct PreClassView: View {
 
     // MARK: 正在录（收起了上课页，或上次没下课）
 
+    /// 首页大卡片：录音状态、课名；到下课时间时显示倒计时和延长；录音中断时红字、细红框、蓝色「继续录音」
     private var inClassCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text(controller.recordingSubtitle).monospacedDigit()
-            } icon: {
-                Image(systemName: "waveform")
-                    .foregroundStyle(controller.isPaused ? Color.secondary : Color.red)
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let remain = ui.endRemaining(now: ctx.date)
+            let stopped = controller.recordingStopped
+            VStack(alignment: .leading, spacing: 4) {
+                Label {
+                    Text(controller.recordingSubtitle).monospacedDigit()
+                } icon: {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(controller.isPaused ? Color.secondary : Color.red)
+                }
+                .font(.footnote.weight(stopped ? .semibold : .regular))
+                .foregroundStyle(stopped ? Color.red : Color.primary.opacity(0.7))
 
-            Text(controller.displayTitle)
-                .font(.title2.weight(.semibold))
-                .frame(minHeight: 44, alignment: .leading)
+                Text(controller.displayTitle)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(minHeight: 44, alignment: .leading)
 
-            Button {
-                ui.showClass = true
-            } label: {
-                Text("回到上课页")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 34)
+                if let remain {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(remain == 0 && ui.photoBusySince != nil ? "正在保存照片" : "\(remain) 秒后停止并保存")
+                                .font(.headline.monospacedDigit())
+                            if let label = ui.classEndLabel(for: controller) {
+                                Text(label)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.primary.opacity(0.7))
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        Button("延长 10 分钟") {
+                            let newEnd = ui.extendClass(controller)
+                            controller.showToast("已延长到 \(hourMinute.string(from: newEnd))")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .fontWeight(.semibold)
+                    }
+                    .padding(12)
+                    .background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 14))
+                    .padding(.top, 4)
+                }
+
+                HStack(spacing: 10) {
+                    if controller.isPaused {
+                        Button {
+                            Task { await controller.resumeClass() }
+                        } label: {
+                            Text("继续录音")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(controller.statusText == "恢复中")
+                    }
+                    Button {
+                        ui.showClass = true
+                    } label: {
+                        Text("回到上课页")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .padding(.top, 10)
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.large)
-            .padding(.top, 10)
+            .padding(.vertical, 6)
         }
-        .padding(.vertical, 6)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 26)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                .overlay {
+                    if controller.recordingStopped {
+                        RoundedRectangle(cornerRadius: 26).strokeBorder(Color.red.opacity(0.5), lineWidth: 1)
+                    }
+                }
+        )
     }
 
     // MARK: 出问题才出现的一行
@@ -239,7 +290,7 @@ struct PreClassView: View {
             return Problem(text: expiryText + "，连上电脑所在的 Wi-Fi 后会自动续签")
         }
         if controller.settings.url.isEmpty || controller.settings.pass.isEmpty {
-            return Problem(text: "还没连上电脑，字幕和答案用不了", action: "去连接") {
+            return Problem(text: "还没设置中转服务器，字幕和答案用不了", action: "去设置") {
                 controller.modal = .settings
             }
         }

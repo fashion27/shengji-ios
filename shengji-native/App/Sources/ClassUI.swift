@@ -62,16 +62,33 @@ final class ClassUI: ObservableObject {
     /// 这节课按课表几点下课；延长过就用延长后的时间。不是课表里的课返回 nil。
     func classEnd(for controller: ClassController) -> Date? {
         if let extendedEnd { return extendedEnd }
+        return classBlock(for: controller)?.end
+    }
+
+    /// 本节在课表里的那一段。连堂（同一门课相邻两条、间隔不超过 30 分钟）先合成一段，
+    /// 大课间不倒计时，只在最后一条结束时倒计时。merged 表示这段由几条合成
+    func classBlock(for controller: ClassController) -> (end: Date, merged: Bool)? {
         // 同一门课一天可能有两节：只认开始录音时正在上、或 30 分钟内开始的那一节，
         // 免得下午录音时拿上午那节的下课时间，一开录就被自动下课
-        guard let session = controller.session,
-              let occ = controller.todayOccurrences.first(where: {
-                  courseKey($0.summary) == courseKey(session.title)
-                      && $0.end > session.startedAt
-                      && $0.start <= session.startedAt.addingTimeInterval(30 * 60)
-              })
-        else { return nil }
-        return occ.end
+        guard let session = controller.session else { return nil }
+        let key = courseKey(session.title)
+        let blocks = mergeBackToBack(controller.todayOccurrences)
+        guard let occ = blocks.first(where: {
+            courseKey($0.summary) == key
+                && $0.end > session.startedAt
+                && $0.start <= session.startedAt.addingTimeInterval(30 * 60)
+        }) else { return nil }
+        let parts = controller.todayOccurrences.filter {
+            courseKey($0.summary) == key && $0.start >= occ.start && $0.end <= occ.end
+        }
+        return (occ.end, parts.count > 1)
+    }
+
+    /// 首页、上课页副标题用：「11:30 下课」或「11:30 连堂结束」
+    func classEndLabel(for controller: ClassController) -> String? {
+        if let extendedEnd { return "延长到 \(hourMinute.string(from: extendedEnd))" }
+        guard let block = classBlock(for: controller) else { return nil }
+        return "\(hourMinute.string(from: block.end)) \(block.merged ? "连堂结束" : "下课")"
     }
 
     /// 到下课时间后先倒数 60 秒，再停止并保存。
@@ -156,8 +173,9 @@ final class ClassUI: ObservableObject {
             if held, now < end.addingTimeInterval(Self.maxHold) { return }
             holdExpired = true
         }
-        // 开始倒数前必须让人看得到：答案、设置还开着就先关掉，露出倒计时横幅。相机不关，横幅在相机里
-        if endDeadline == nil, covered, !cameraOpen {
+        // 开始倒数前必须让人看得到：设置开着就先关掉，露出倒计时横幅。
+        // 答案页不关（倒计时细条在答案页底部），相机不关（横幅在相机里）
+        if endDeadline == nil, controller.modal == .settings {
             controller.modal = nil
         }
         let deadline = endDeadline ?? now.addingTimeInterval(Self.endGrace)
@@ -170,13 +188,14 @@ final class ClassUI: ObservableObject {
             photoTimedOut = true
         }
         controller.endClass()
+        let keepAnswer = controller.modal == .answer
         if photoTimedOut {
             controller.showToast("照片没能及时保存，录音已停止")
         } else if cameraOpen {
             let saved = controller.toastMessage
             controller.showToast(saved.isEmpty ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止。\(saved)")
         }
-        reset()
+        reset(keepClassView: keepAnswer)
     }
 
     /// 只在值变化时赋值：每秒的 tick 不应让整个界面每秒重绘
@@ -198,15 +217,17 @@ final class ClassUI: ObservableObject {
 
     /// 点名答案的状态：没看的那份被顶掉时，按存下的那份算
     func rollcallState(_ controller: ClassController) -> RollcallAnswerState {
-        if let saved = unseenRollcall,
+        // 有待切换的点名新题时按新题显示，不让上一份没看的点名抢先
+        if controller.pendingCallState == nil, let saved = unseenRollcall,
            !(controller.activeSheet?.isNameCall == true && controller.activeSheet?.isHistory == false) {
             return saved.isError ? .failed : .ready
         }
         return controller.rollcallAnswerState
     }
 
-    func reset() {
-        showClass = false
+    /// keepClassView：下课时答案页还开着，先不关上课页（答案页挂在它上面），关掉答案后再收起
+    func reset(keepClassView: Bool = false) {
+        if !keepClassView { showClass = false }
         unseenRollcall = nil
         seenAnswerAt = nil
         extendedEnd = nil

@@ -92,7 +92,10 @@ final class N1CoreTests: XCTestCase {
         XCTAssertEqual(AskStreamEvent.parse(line: #"{"d":"第一句"}"#), .delta("第一句"))
         XCTAssertEqual(AskStreamEvent.parse(line: #"{"e":"欠费","code":"arrears","fatal":true}"#), .error(message: "欠费", code: "arrears", fatal: true))
         XCTAssertEqual(AskStreamEvent.parse(line: #"{"done":true,"ms":1234}"#), .done(ms: 1234))
-        XCTAssertEqual(AskStreamEvent.parse(line: "not-json"), .ignored)
+        // 三审 R02：坏记录当出错；合法对象的未知字段照旧忽略
+        XCTAssertEqual(AskStreamEvent.parse(line: "not-json"), AskStreamEvent.corrupt)
+        XCTAssertEqual(AskStreamEvent.parse(line: "[1,2]"), AskStreamEvent.corrupt)
+        XCTAssertEqual(AskStreamEvent.parse(line: #"{"hb":1}"#), .ignored)
     }
 
     // MARK: - MarksExporter & Session Elapsed

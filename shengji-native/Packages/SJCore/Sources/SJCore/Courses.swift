@@ -124,6 +124,24 @@ public func slotsToday(_ slots: [ScheduleSlot], now: Date, calendar: Calendar = 
     return out.sorted { $0.start < $1.start }
 }
 
+/// 连堂：同一天里相邻的两条（中间没有别的课）、清洗后同课名、间隔不超过 maxGap，合成一条。
+/// 课表常把四节课写成两条（中间大课间 20 分钟），下课倒计时只该在最后一条结束时出现。
+/// 有重叠的同名条目也合并，取较晚的结束时间。
+public func mergeBackToBack(_ occ: [CourseOccurrence], maxGap: TimeInterval = 30 * 60) -> [CourseOccurrence] {
+    var out: [CourseOccurrence] = []
+    for o in occ.sorted(by: { $0.start < $1.start }) {
+        if let last = out.last,
+           courseKey(last.summary) == courseKey(o.summary), !courseKey(o.summary).isEmpty,
+           o.start.timeIntervalSince(last.end) <= maxGap,
+           Calendar.current.isDate(last.start, inSameDayAs: o.start) {
+            out[out.count - 1] = CourseOccurrence(summary: last.summary, start: last.start, end: max(last.end, o.end))
+        } else {
+            out.append(o)
+        }
+    }
+    return out
+}
+
 /// 正在上的课优先；否则 aheadMinutes 分钟内即将开始的最近一节。
 public func currentOccurrence(_ occ: [CourseOccurrence], now: Date, aheadMinutes: Int = 15) -> CourseOccurrence? {
     let ongoing = occ

@@ -109,6 +109,14 @@ public struct AskBody: Encodable, Equatable {
     public private(set) var img: String?
     /// nil 关闭，空字典启用文本筛选。只传原文的 UTF-16 区间，不附加字幕副本。
     public var focus: [String: [[Int]]]?
+    /// 请中转多给一行「备用：」换个开头。旧中转忽略这个字段，照常四行。
+    public var alt: Bool?
+    /// 上一节提纲：深想带完整的，快答只在有对比线索时带一小段
+    public var prevOutline: String?
+    /// 深想：已经显示的快答
+    public var draft: QAItem?
+    /// 深想「换两个角度」：不要再用的角度
+    public var avoid: [String]?
 
     public init(
         mode: String = "text",
@@ -160,9 +168,10 @@ public struct AskBody: Encodable, Equatable {
         outline: String? = nil,
         pre: Bool = false,
         focus: [String: [[Int]]]? = nil,
-        img: String? = nil
+        img: String? = nil,
+        prevOutline: String? = nil
     ) -> AskBody {
-        AskBody(
+        var body = AskBody(
             kind: "answer",
             subject: subject,
             front: front,
@@ -175,6 +184,41 @@ public struct AskBody: Encodable, Equatable {
             focus: focus,
             img: img
         )
+        body.alt = true
+        body.prevOutline = nonEmpty(prevOutline)
+        return body
+    }
+
+    /// 深想：快答出完后发。带快答草稿、上一节提纲；换角度时带上要避开的角度
+    public static func deep(
+        subject: String,
+        front: String,
+        tail: String,
+        draft: QAItem,
+        notesHash: String? = nil,
+        notes: String? = nil,
+        recent: String? = nil,
+        outline: String? = nil,
+        prevOutline: String? = nil,
+        avoid: [String] = [],
+        focus: [String: [[Int]]]? = nil
+    ) -> AskBody {
+        var body = AskBody(
+            kind: "deep",
+            subject: subject,
+            front: front,
+            tail: tail,
+            notesHash: nonEmpty(notesHash),
+            notes: nonEmpty(notesHash) == nil ? nonEmpty(notes) : nil,
+            recent: nonEmpty(recent),
+            outline: nonEmpty(outline)
+        )
+        body.draft = draft
+        body.prevOutline = nonEmpty(prevOutline)
+        body.avoid = avoid.isEmpty ? nil : avoid
+        // 与快答同一份字幕坐标：中转据此不把影片、音乐、旁聊当老师原话
+        body.focus = focus
+        return body
     }
 
     public static func followup(
@@ -249,11 +293,31 @@ public enum AskStreamEvent: Equatable {
     case done(ms: Int?)
     case ignored
 
+    /// 无法解析的非空记录（非法 JSON、非法 UTF-8、不是对象）：当作出错，整次请求不能算成功。
+    /// 合法对象里没有约定字段的（以后加的扩展）照旧忽略
+    public static let corrupt = AskStreamEvent.error(message: "回复数据损坏", code: "corrupt", fatal: false)
+
     public static func parse(line: String) -> AskStreamEvent {
-        guard let data = line.data(using: .utf8),
+        if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .ignored }
+        guard line != NDJSONLineDecoder.corruptLine,
+              let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data, options: []),
               let dict = obj as? [String: Any]
-        else { return .ignored }
+        else { return corrupt }
+
+        // 四审 F05：已知字段先判类型。给了却类型不对（{"d":42}、{"e":[]}、{"done":"yes"}）算坏记录，
+        // 不能当成“没有这个字段”忽略掉；null 当没有。只有心跳、用量和纯扩展对象可以略过
+        func wrong(_ key: String, _ ok: (Any) -> Bool) -> Bool {
+            guard let raw = dict[key], !(raw is NSNull) else { return false }
+            return !ok(raw)
+        }
+        let isString: (Any) -> Bool = { $0 is String }
+        let isBool: (Any) -> Bool = { !($0 is String) && $0 is Bool }
+        let isNumber: (Any) -> Bool = { !($0 is String) && $0 is NSNumber }
+        if wrong("e", isString) || wrong("d", isString) || wrong("s", isString) || wrong("code", isString)
+            || wrong("done", isBool) || wrong("fatal", isBool) || wrong("partial", isBool) || wrong("ms", isNumber) {
+            return corrupt
+        }
 
         if let err = dict["e"] as? String {
             let code = dict["code"] as? String

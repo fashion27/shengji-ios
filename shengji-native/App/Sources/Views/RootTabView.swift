@@ -28,6 +28,8 @@ struct RootTabView: View {
     }
     @Environment(\.scenePhase) private var scenePhase
     @State private var selection: RootTab = .classroom
+    /// 上课页 30 秒没操作就调暗屏幕（省电），一碰就恢复
+    @StateObject private var dimmer = ScreenDimmer()
 
     /// 录音期间整个 App 用深色（设置里可以关）
     private var scheme: ColorScheme? {
@@ -63,18 +65,30 @@ struct RootTabView: View {
         }
         .preferredColorScheme(scheme)
         .overlay(alignment: .top) { toast }
+        .background { TouchWakeView { dimmer.wake() } }
         // 到下课时间：前台倒数 60 秒后停止并保存；后台只发通知不停录
         .task(id: controller.isInClass) {
             while controller.isInClass, !Task.isCancelled {
                 endTick()
+                // 答案页、相机、设置开着时要看屏幕，不调暗
+                dimmer.tick(enabled: ui.showClass && controller.isInClass && ui.appActive && controller.modal == nil)
                 try? await Task.sleep(for: .seconds(1))
             }
+            dimmer.restore()
         }
+        // 点名、下课倒计时、弹出答案：立刻恢复亮度
+        .onChange(of: controller.nameHits) { _, _ in dimmer.wake() }
+        // 空键点名等新题超时作废：撤掉对应的点名提醒
+        .onChange(of: controller.expiredCalls) { _, _ in ui.acknowledgeRollcall(controller) }
+        .onChange(of: ui.unseenRollcall?.at, initial: true) { _, at in controller.unseenAnswerAt = at }
+        .onChange(of: ui.endDeadline) { _, deadline in if deadline != nil { dimmer.wake() } }
+        .onChange(of: ui.showClass) { _, shown in if !shown { dimmer.restore() } }
         // 相机开关、按快门、照片存好：立即检查一次，不等下一秒
         .onChange(of: controller.modal) { _, _ in endTick() }
         .onChange(of: ui.photoBusySince) { _, _ in endTick() }
         .onChange(of: controller.isInClass) { _, inClass in
-            if !inClass { ui.reset() }
+            // 下课时答案页还开着：上课页先留着，免得答案页跟着被关掉
+            if !inClass { ui.reset(keepClassView: controller.modal == .answer) }
         }
         // 被点名的答案出来了（含没拿到答案）：正在看就算看过；相机或设置开着时先记下，关掉后再弹出。
         // 看旧课问答后换回的本节答案按出题时间认，看过的不再算新答案
@@ -88,6 +102,9 @@ struct RootTabView: View {
             }
         }
         .onChange(of: controller.modal) { old, new in
+            if new != nil { dimmer.wake() }
+            // 下课后留着的答案页关掉了：收起上课页
+            if new == nil, !controller.isInClass, ui.showClass { ui.showClass = false }
             if new == .answer, let sheet = controller.activeSheet, sheet.isNameCall, !sheet.isHistory {
                 markRollcallAnswerSeen(sheet)
             }
@@ -106,6 +123,7 @@ struct RootTabView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             ui.appActive = phase == .active
+            if phase != .active { dimmer.restore() }
             if phase == .active {
                 controller.presentPendingAnswer(reason: .foreground)
             }

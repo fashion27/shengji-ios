@@ -624,10 +624,10 @@ struct CameraSheetView: View {
             StatusBanner(
                 icon: "clock",
                 iconColor: .secondary,
-                title: "\(hourMinute.string(from: end)) 下课",
-                detail: "\(remain) 秒后停止录音并保存",
+                title: "\(remain) 秒后停止并保存",
+                detail: ui.classEndLabel(for: controller) ?? "\(hourMinute.string(from: end)) 下课",
                 action: "延长 10 分钟",
-                prominent: false,
+                prominent: true,
                 perform: extend
             )
         case .waitingPhoto(let end):

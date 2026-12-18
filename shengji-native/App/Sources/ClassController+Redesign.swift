@@ -55,14 +55,36 @@ extension ClassController {
         isPaused && statusText == "收音中断"
     }
 
-    /// 标题下的副标题：「录音中 32:15」「已暂停 · 已录 32:15」。离线、重连中的前缀由界面另加
+    /// 标题下的副标题：「录音中 32:15」「已暂停 · 已录 32:15」「录音中断 · 已录 32:15」。字幕状态由界面另加
     var recordingSubtitle: String {
+        if recordingStopped { return "录音中断 · 已录 \(recordingClock(elapsedSeconds))" }
         if isPaused { return "已暂停 · 已录 \(recordingClock(elapsedSeconds))" }
         return "录音中 \(recordingClock(elapsedSeconds))"
     }
 
+    /// 字幕连接的一句话状态（录音照常时才有）：重连中、已断开
+    var captionLinkNote: String? {
+        guard isRunning, !isPaused else { return nil }
+        if isOffline { return "字幕已断开" }
+        if isReconnecting { return "字幕重连中" }
+        return nil
+    }
+
+    /// 「刚讲了啥」：暂停或录音中断时也能用，只总结已录的内容
+    var canRecap: Bool {
+        canStartAsk || (isPaused && session != nil && !isAsking)
+    }
+
+    /// 主按钮「看答案」是不是被点名的答案（是就用橙色）
+    var answerIsRollcall: Bool {
+        guard let sheet = activeSheet, !sheet.isHistory else { return false }
+        return sheet.isNameCall
+    }
+
     /// 当前这次点名的答案状态，给点名提醒条和附属条用
     var rollcallAnswerState: RollcallAnswerState {
+        // 答案页开着时被点了新题、还没切过去：提醒条按新题的准备情况显示
+        if let pending = pendingCallState { return pending }
         if let sheet = activeSheet, sheet.isNameCall, !sheet.isHistory {
             if sheet.isStreaming { return .preparing }
             if sheet.isError { return .failed }
@@ -75,6 +97,13 @@ extension ClassController {
     /// 打开本节点名的答案（有预览卡就走预览卡）。
     /// saved：还没看的点名答案；它已被「刚讲了啥」等新答案顶掉时，换回它再打开（只读已有结果，不发新请求）
     func openRollcallAnswer(saved: ActiveSheet? = nil) {
+        // 被点新题后先关了答案页：点提醒条直接按点名答新题（有备答就接管）
+        if answerPendingCall() { return }
+        // 新题还没听清：等着，不打开无关的旧答案（B03）
+        if pendingCallWaitingQuestion {
+            showToast("老师的新题还没听清，听清后自动准备回答")
+            return
+        }
         if roundPreview?.called == true, roundPreview?.canOpen == true {
             openRoundAnswer()
         } else if let sheet = activeSheet, sheet.isNameCall, !sheet.isHistory {

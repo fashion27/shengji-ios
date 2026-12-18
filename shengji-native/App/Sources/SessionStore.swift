@@ -188,6 +188,47 @@ final class SessionStore {
         }
     }
 
+    /// 提纲待整理的流水（只在本机用于崩溃恢复，不进导出包）
+    private func outlineJournalURL(sessionId: String) -> URL {
+        rootURL.appendingPathComponent(sessionId, isDirectory: true).appendingPathComponent("outline-pending.jsonl")
+    }
+
+    /// 流水写失败时回调（主线程）：控制器记日志，并在下次提纲存盘时把完整快照写进课程记录
+    /// 参数：课程、这次写的第一条流水序号、原因
+    var onOutlineJournalError: (@MainActor (String, Int?, String) -> Void)?
+
+    func appendOutlineJournal(sessionId: String, entries: [OutlineJournalEntry]) {
+        guard !entries.isEmpty else { return }
+        let dir = rootURL.appendingPathComponent(sessionId, isDirectory: true)
+        let url = outlineJournalURL(sessionId: sessionId)
+        let encoder = JSONEncoder()
+        var data = Data()
+        for e in entries {
+            guard let line = try? encoder.encode(e) else { continue }
+            data.append(line)
+            data.append(0x0A)
+        }
+        let report = onOutlineJournalError
+        let firstSeq = entries.first?.seq
+        transcriptQueue.async {
+            func fail(_ why: String) {
+                Task { @MainActor in report?(sessionId, firstSeq, why) }
+            }
+            guard FileManager.default.fileExists(atPath: dir.path) else { return fail("课程目录不在") }
+            do {
+                try JournalFile.append(data, to: url)
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 从提纲快照出发重放流水；既没有快照也没有流水（旧版本上的课）返回 nil
+    func readOutlineLedger(sessionId: String, base: SessionOutline?) -> OutlineLedger? {
+        transcriptQueue.sync {}
+        return OutlineLedger.replay(JournalFile.lines(at: outlineJournalURL(sessionId: sessionId)), base: base)
+    }
+
     /// 读取字幕文件末尾最多 maxLines 行（从文件尾回读，避免大文件整读）。
     func readTranscriptTail(sessionId: String, maxLines: Int) -> [String] {
         guard maxLines > 0 else { return [] }

@@ -6,18 +6,42 @@ import SwiftUI
 // 正常点图标打开 App 不会带这个参数，完全不受影响。
 
 enum DemoScene: String, CaseIterable {
-    /// 上课页：在讲主题 + 重连中
+    /// 上课页：平常（在讲主题）
     case normal
-    /// 上课页：被点名，参考答案已好
+    /// 上课页：被点名，参考答案已好（横幅 + 橙色「看答案」）
     case rollcall
-    /// 上课页：连不上字幕服务 + 下课倒计时同时出现
+    /// 上课页：字幕重连中 + 下课倒计时
     case countdown
-    /// 上课页：录音停了
+    /// 上课页：录音意外中断（拍照、刚讲了啥仍可用，蓝色继续录音）
     case stopped
-    /// 收起上课页：标签栏上方附属条在倒计时
+    /// 收起上课页：首页卡片和附属条在倒计时（连堂）
     case accessory
     /// 相机：推迟用完后在相机里倒计时
     case camera
+    /// 答案页：被点名，快答 + 换个开头
+    case answer
+    /// 答案页：还没听清问题、正在准备回答
+    case answerWait
+    /// 答案页：没听清老师的问题
+    case answerUnclear
+    /// 答案页：开着答案页到了下课，倒计时细条在底部
+    case answerEnd
+    /// 答案页：字幕断开时作答
+    case answerOffline
+    /// 答案页：深想到了（可以接着说 + 其他角度）
+    case answerDeep
+    /// 答案页：深想发现快答说错，给出修正
+    case answerFix
+    /// 答案页：老师换了新问题
+    case answerNewQ
+    /// 答案页：看答案时又被确认点名，题目变了（A）
+    case answerCall
+    /// 答案页：老师改了题、新题还没听清（D 前 5 秒）
+    case answerRetitle
+    /// 答案页：改题 5 秒后还没听清，给“重答”（D）
+    case answerRetitleLate
+    /// 答案页：已滑过快答，修正在上方（C）
+    case answerFixAbove
 
     /// 启动参数里的演示场景；没有就是正常启动
     static var fromLaunch: DemoScene? {
@@ -59,9 +83,22 @@ struct DemoRootView: View {
         c.nowTopic = .init(a: 40, b: 45, topic: "关键帧插值与速度曲线", movie: false)
         ui.darkWhileRecording = true
 
+        let demoAnswer = ParsedAnswer(
+            question: "缓入缓出在速度曲线上是什么形状？",
+            keywords: [],
+            answer: "两头平、中间高的钟形。开始和结束时速度接近 0，中间最快。所以动作起步和停下都更柔和。",
+            basis: "首句见字幕｜两头平、中间高的钟形。",
+            alt: "就像一座小山包。"
+        )
+        func openAnswer(_ sheet: ClassController.ActiveSheet) async {
+            ui.showClass = true
+            try? await Task.sleep(for: .seconds(1.5))
+            c.activeSheet = sheet
+            c.modal = .answer
+        }
+
         switch scene {
         case .normal:
-            c.linkState = .reconnecting
             ui.showClass = true
         case .rollcall:
             c.nameHits = 1
@@ -70,16 +107,11 @@ struct DemoRootView: View {
                 status: "参考答案",
                 at: now,
                 isNameCall: true,
-                answer: ParsedAnswer(
-                    question: "缓入缓出在速度曲线上是什么形状？",
-                    keywords: ["速度曲线", "缓入缓出"],
-                    answer: "两头平、中间高的钟形：开始和结束时速度接近 0，中间最快。",
-                    basis: "笔记｜关键帧插值"
-                )
+                answer: demoAnswer
             )
             ui.showClass = true
         case .countdown:
-            c.errorText = "连不上中转：请求超时"
+            c.linkState = .reconnecting
             ui.extendedEnd = now.addingTimeInterval(-5)
             ui.showClass = true
         case .stopped:
@@ -88,7 +120,13 @@ struct DemoRootView: View {
             c.statusText = "收音中断"
             ui.showClass = true
         case .accessory:
-            ui.extendedEnd = now.addingTimeInterval(-5)
+            // 连堂：课表两条中间隔 20 分钟大课间，合成一节，后一条刚结束
+            let end = now.addingTimeInterval(-5)
+            c.todayOccurrences = [
+                CourseOccurrence(summary: "高等数学", start: end.addingTimeInterval(-110 * 60),
+                                 end: end.addingTimeInterval(-65 * 60)),
+                CourseOccurrence(summary: "高等数学", start: end.addingTimeInterval(-45 * 60), end: end),
+            ]
             ui.showClass = false
         case .camera:
             // 推迟期已过：相机开着也直接在相机里倒数
@@ -96,6 +134,83 @@ struct DemoRootView: View {
             ui.showClass = true
             try? await Task.sleep(for: .seconds(1.5))
             c.modal = .camera
+        case .answer:
+            let at = now.addingTimeInterval(-14)
+            c.deepByAt[at] = ClassController.DeepState(status: .running)
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: demoAnswer))
+        case .answerWait:
+            c.isAsking = true
+            await openAnswer(.init(kind: .answer, status: "正在回答", isStreaming: true, at: now,
+                                   isNameCall: true, answer: ParsedAnswer()))
+        case .answerUnclear:
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: now, isNameCall: true,
+                                   answer: ParsedAnswer(
+                                       question: "未听到明确提问｜老师刚在讲：贝塞尔插值和速度曲线",
+                                       answer: "可能是在问速度曲线。",
+                                       basis: "⚠ 待核对"
+                                   )))
+        case .answerEnd:
+            // 推迟期已过：答案页开着也开始倒数，答案页不关
+            ui.extendedEnd = now.addingTimeInterval(-(ClassUI.maxHold + 5))
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: now, isNameCall: true, answer: demoAnswer))
+        case .answerOffline:
+            c.linkState = .offline
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: now, answer: demoAnswer))
+        case .answerDeep:
+            let at = now.addingTimeInterval(-20)
+            c.deepByAt[at] = ClassController.DeepState(status: .done, result: ParsedDeep(
+                more: "速度曲线越陡，动作越快；两头平说明起步和停下都在慢慢变速，所以看起来不生硬。",
+                angles: [
+                    DeepAngle(label: "曲线", text: "线性插值是一条水平线，速度从头到尾一样。"),
+                    DeepAngle(label: "观感", text: "缓入缓出更像真实物体，有惯性。"),
+                    DeepAngle(label: "操作", text: "在图表编辑器里拖动手柄就能调出这个形状。"),
+                ]
+            ))
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: demoAnswer))
+        case .answerFix:
+            let at = now.addingTimeInterval(-16)
+            c.deepByAt[at] = ClassController.DeepState(status: .done, result: ParsedDeep(
+                more: "",
+                fix: "关键帧插值默认是贝塞尔插值。",
+                quote: "这个软件默认用的是贝塞尔插值",
+                save: "更正一下，默认是贝塞尔插值。"
+            ))
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: ParsedAnswer(
+                question: "这个软件默认用的是哪种插值？",
+                answer: "默认是线性插值。速度从头到尾不变。",
+                basis: "⚠ 待核对"
+            )))
+        case .answerNewQ:
+            let at = now.addingTimeInterval(-40)
+            c.deepByAt[at] = ClassController.DeepState(status: .failed)
+            c.demoNewQuestion = "先不谈形状，那速度曲线上的手柄是干什么的？"
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: demoAnswer))
+        case .answerCall:
+            let at = now.addingTimeInterval(-30)
+            c.demoNotice = .call("那速度曲线上的手柄是干什么的？")
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: demoAnswer))
+        case .answerRetitle, .answerRetitleLate:
+            let at = now.addingTimeInterval(-20)
+            c.demoNotice = .retitled(since: scene == .answerRetitle ? now.addingTimeInterval(3600) : now.addingTimeInterval(-6))
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: ParsedAnswer(
+                question: "这个软件默认用的是哪种插值？",
+                answer: "默认是贝塞尔插值。可以拉手柄调快慢。",
+                basis: "⚠ 待核对"
+            )))
+        case .answerFixAbove:
+            let at = now.addingTimeInterval(-60)
+            c.deepByAt[at] = ClassController.DeepState(status: .done, result: ParsedDeep(
+                more: "贝塞尔可以拉手柄调快慢，线性只能匀速。",
+                fix: "关键帧插值默认是贝塞尔插值。",
+                quote: "这个软件默认用的是贝塞尔插值",
+                save: "更正一下，默认是贝塞尔插值。"
+            ))
+            c.demoFixAbove = true
+            await openAnswer(.init(kind: .answer, status: "参考答案", at: at, isNameCall: true, answer: ParsedAnswer(
+                question: "这个软件默认用的是哪种插值？",
+                answer: "默认是线性插值。速度从头到尾不变。",
+                basis: "⚠ 待核对"
+            )))
         }
     }
 }

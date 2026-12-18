@@ -72,6 +72,8 @@ public struct EpisodeTracker {
     }
     public private(set) var current: Question?
     public private(set) var openedCount = 0
+    /// 老师更正、换题、改数值或加限制让当前题作废的次数（超时过期不算）。答案页据此判断原题已失效
+    public private(set) var corrections = 0
     private var candidate: Question?
     private var lastSignalMs: Int64 = 0
     private var previous: (key: String, text: String, atMs: Int64)?
@@ -127,8 +129,9 @@ public struct EpisodeTracker {
         if previous?.key == key { previous = nil }
         let before = openedCount
         if let question = current ?? candidate {
-            if excluded && question.evidence[key] != nil { reset() }
+            if excluded && question.evidence[key] != nil { reset(); corrections += 1 }
             else if !excluded && question.validity.invalidated(by: text, key: key, names: names) {
+                corrections += 1
                 // 改写当前句允许重新定稿；另一句已经替题时，旧编号的迟到修订不能换回去。
                 if question.key != key && question.evidence[key] == nil {
                     superseded.append(question.key)

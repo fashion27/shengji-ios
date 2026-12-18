@@ -49,12 +49,21 @@ public struct AnswerPhotoPolicy {
         return data.base64EncodedString()
     }
 
-    public func usable(in current: Scope?, now: Date, question: String?) -> Bool {
-        guard current == scope, (0.0..<600.0).contains(now.timeIntervalSince(capturedAt)) else { return false }
-        guard let boundAt else { return true }
-        guard questionKey == question else { return false }
+    /// 照片不能用的具体原因：换了课、撤了授权或重拍（scope），超过 10 分钟或指代过时（expired），题目变了（question）
+    public enum Unusable: Equatable { case scope, expired, question }
+
+    public func unusableReason(in current: Scope?, now: Date, question: String?) -> Unusable? {
+        guard current == scope else { return .scope }
+        guard (0.0..<600.0).contains(now.timeIntervalSince(capturedAt)) else { return .expired }
+        guard let boundAt else { return nil }
+        guard questionKey == question else { return .question }
         // 没有回合编号时，只认当时的这句指代，并限制在原始末尾窗口内。
-        return question != nil || (0..<ClassroomConstants.tailSec).contains(now.timeIntervalSince(boundAt))
+        if question == nil, !(0..<ClassroomConstants.tailSec).contains(now.timeIntervalSince(boundAt)) { return .expired }
+        return nil
+    }
+
+    public func usable(in current: Scope?, now: Date, question: String?) -> Bool {
+        unusableReason(in: current, now: now, question: question) == nil
     }
 
     public mutating func bind(in current: Scope?, now: Date, question: String?,

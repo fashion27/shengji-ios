@@ -13,6 +13,8 @@ struct InClassView: View {
 
     @State private var confirmEnd = false
     @State private var isAtBottom = true
+    /// 手指正在拖或惯性滚动。字幕变长把内容顶出底部时不算离开底部，只有自己往上翻才算
+    @State private var userScrolling = false
     @State private var quiet = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -59,17 +61,26 @@ struct InClassView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    CaptionFlow(controller: controller)
+                    CaptionFlow(captions: controller.captions, isPaused: controller.isPaused,
+                                namesRaw: controller.settings.namesRaw)
+                        .equatable()
                         .padding(.horizontal, 20)
                         .padding(.top, 8)
                     Color.clear.frame(height: 1).id(Self.bottomID)
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .onScrollPhaseChange { _, phase in
+                    userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
+                }
                 .onScrollGeometryChange(for: Bool.self) { geo in
                     geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 48
                 } action: { _, nearBottom in
-                    isAtBottom = nearBottom
+                    if nearBottom {
+                        isAtBottom = true
+                    } else if userScrolling {
+                        isAtBottom = false
+                    }
                 }
                 .onChange(of: controller.captions.last?.text) { _, _ in
                     guard isAtBottom else { return }
@@ -141,11 +152,11 @@ struct InClassView: View {
                     if ui.hasPendingRollcall(controller) {
                         RollcallBar(controller: controller, ui: ui)
                     }
-                    if let banner = banner(now: context.date) {
-                        banner
-                    }
                     if let countdown = countdownBanner(now: context.date) {
                         countdown
+                    }
+                    if let banner = banner(now: context.date) {
+                        banner
                     }
                     if controller.roundPreview?.called == true {
                         roundCard
@@ -224,14 +235,14 @@ struct InClassView: View {
                 if ui.hasPendingRollcall(controller) {
                     RollcallBar(controller: controller, ui: ui)
                 }
-                let topBanner = banner(now: context.date)
-                if let topBanner {
-                    topBanner
-                }
-                // 倒计时单独一条：有错误横幅时也必须看得到、点得到延长
+                // 倒计时放第一：60 秒内就要停，延长入口必须最先看到
                 let countdown = countdownBanner(now: context.date)
                 if let countdown {
                     countdown
+                }
+                let topBanner = banner(now: context.date)
+                if let topBanner {
+                    topBanner
                 }
                 if topBanner == nil, countdown == nil, !ui.hasPendingRollcall(controller), controller.roundPreview == nil,
                    !controller.isPaused, let topic = controller.nowTopic, !topic.topic.isEmpty {
@@ -269,14 +280,15 @@ struct InClassView: View {
 
     /// ① 顶部横幅：录音异常，同时最多一条，按顺序取第一条
     private func banner(now: Date) -> StatusBanner? {
+        // 录音中断：只说原因和已录时长，「继续录音」只在底部一个
         if controller.recordingStopped {
             return StatusBanner(
                 icon: "exclamationmark.circle",
                 iconColor: .red,
-                title: "录音停了",
-                detail: "已录到 \(recordingClock(controller.elapsedSeconds))",
-                action: "继续录音",
-                prominent: true
+                title: "录音中断",
+                detail: "麦克风暂时不可用 · 已录 \(recordingClock(controller.elapsedSeconds))",
+                action: nil,
+                prominent: false
             ) {
                 Task { await controller.resumeClass() }
             }
@@ -300,8 +312,8 @@ struct InClassView: View {
                 return StatusBanner(
                     icon: "wifi.exclamationmark",
                     iconColor: .orange,
-                    title: "连不上字幕服务",
-                    detail: controller.errorText,
+                    title: "字幕连接失败",
+                    detail: "录音仍在继续",
                     action: "检查设置",
                     prominent: false
                 ) {
@@ -312,10 +324,10 @@ struct InClassView: View {
                 return StatusBanner(
                     icon: "exclamationmark.circle",
                     iconColor: .red,
-                    title: "没能继续录音",
-                    detail: controller.errorText,
-                    action: "重试",
-                    prominent: true
+                    title: "暂时无法继续录音",
+                    detail: "麦克风暂时不可用 · 已录 \(recordingClock(controller.elapsedSeconds))，点下方继续录音再试",
+                    action: nil,
+                    prominent: false
                 ) {
                     Task { await controller.resumeClass() }
                 }
@@ -337,13 +349,14 @@ struct InClassView: View {
     /// 下课倒计时横幅：和错误横幅分开，两条可以同时出现
     private func countdownBanner(now: Date) -> StatusBanner? {
         if let remain = ui.endRemaining(now: now), let end = ui.classEnd(for: controller) {
+            let photo = remain == 0 && ui.photoBusySince != nil
             return StatusBanner(
-                icon: "clock",
+                icon: "timer",
                 iconColor: .secondary,
-                title: "\(hourMinute.string(from: end)) 下课",
-                detail: remain == 0 && ui.photoBusySince != nil ? "正在保存照片，存好后停止录音" : "\(remain) 秒后停止录音并保存",
+                title: photo ? "正在保存照片" : "\(remain) 秒后停止并保存",
+                detail: photo ? "存好后停止录音" : (ui.classEndLabel(for: controller) ?? "\(hourMinute.string(from: end)) 下课"),
                 action: "延长 10 分钟",
-                prominent: false
+                prominent: true
             ) {
                 let newEnd = ui.extendClass(controller)
                 controller.showToast("已延长到 \(hourMinute.string(from: newEnd))")
@@ -360,8 +373,8 @@ struct RollcallBar: View {
 
     private var detail: String {
         switch ui.rollcallState(controller) {
-        case .preparing: return "正在准备参考答案…"
-        case .ready: return "参考答案好了，点这里看"
+        case .preparing: return "正在准备回答…"
+        case .ready: return "参考答案已备好 ›"
         case .failed: return "没拿到参考答案，点这里查看"
         }
     }
@@ -377,7 +390,7 @@ struct RollcallBar: View {
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("可能点到你了").font(.headline)
-                        Text(detail).font(.footnote).foregroundStyle(.secondary)
+                        Text(detail).font(.footnote).foregroundStyle(Color.primary.opacity(0.72))
                     }
                     Spacer(minLength: 8)
                 }
@@ -392,6 +405,7 @@ struct RollcallBar: View {
             .labelStyle(.iconOnly)
             .buttonStyle(.bordered)
             .buttonBorderShape(.circle)
+            .tint(.gray)
         }
         .padding(.leading, 16)
         .padding(.trailing, 10)
@@ -423,40 +437,39 @@ struct TopicLine: View {
     }
 }
 
-/// 标题下的副标题：红色声波 + 录音中 32:15；离线时前面加「离线」；放片时末尾加「放片」
+/// 标题下的副标题：红色声波 + 录音中 32:15；字幕重连或断开时末尾橙字「· 字幕重连中」；放片时末尾加「放片」。
+/// 声波只在有人说话时动（省电）
 struct RecordingStatusLine: View {
     @ObservedObject var controller: ClassController
 
     var body: some View {
         HStack(spacing: 4) {
-            if controller.isOffline {
-                Image(systemName: "wifi.slash")
-                Text("离线").fontWeight(.semibold)
-                Text("·")
-            } else if controller.isReconnecting {
-                Text("重连中").fontWeight(.semibold)
-                Text("·")
-            }
             Image(systemName: "waveform")
                 .foregroundStyle(controller.isPaused ? Color.secondary : Color.red)
-                .symbolEffect(.variableColor.iterative, isActive: controller.isRunning && !controller.isPaused)
+                .symbolEffect(.variableColor.iterative, isActive: controller.hearsVoice)
             Text(controller.recordingSubtitle)
                 .monospacedDigit()
             if controller.isMovieMode && !controller.isPaused {
                 Text("· 放片")
             }
+            if let note = controller.captionLinkNote {
+                Text("· \(note)")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.orange)
+            }
         }
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color.primary.opacity(0.7))
     }
 }
 
 /// 顶部横幅（设计稿 5 ①）。按钮 44pt 高。
+/// action 为 nil 时不放按钮（例如录音中断：「继续录音」只在底部一个）。prominent 用蓝色实心按钮
 struct StatusBanner: View {
     let icon: String
     let iconColor: Color
     let title: String
     let detail: String
-    let action: String
+    let action: String?
     let prominent: Bool
     let perform: () -> Void
 
@@ -466,24 +479,33 @@ struct StatusBanner: View {
                 .font(.title3)
                 .foregroundStyle(iconColor)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.headline)
-                Text(detail).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                // 标题一行放下（如「58 秒后停止并保存」），放不下就略缩小字号，不折行
+                Text(title).font(.headline.monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                // 灰字提亮到 4.5:1 以上
+                Text(detail).font(.footnote.monospacedDigit()).foregroundStyle(Color.primary.opacity(0.72))
                     .lineLimit(3)
             }
+            .layoutPriority(1)
             Spacer(minLength: 8)
-            Group {
-                if prominent {
-                    Button(action, action: perform)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                } else {
-                    Button(action, action: perform)
-                        .buttonStyle(.bordered)
+            if let action {
+                // 标准尺寸按钮加上下留白，点按区域仍接近 44pt，又不挤占标题
+                let label = Text(action).padding(.vertical, 5)
+                Group {
+                    if prominent {
+                        Button(action: perform) { label }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(action: perform) { label }
+                            .buttonStyle(.bordered)
+                    }
                 }
+                .buttonBorderShape(.capsule)
+                .controlSize(.regular)
+                .fontWeight(.semibold)
+                .fixedSize()
             }
-            .buttonBorderShape(.capsule)
-            .controlSize(.large)
-            .fontWeight(.semibold)
         }
         .padding(.leading, 16)
         .padding(.trailing, 10)
@@ -496,21 +518,25 @@ struct StatusBanner: View {
 // MARK: 字幕
 
 /// 字幕按段落显示；被叫到的名字橙色加粗，不用色块。
-struct CaptionFlow: View {
-    @ObservedObject var controller: ClassController
+/// 只收值不收控制器：录音计时每秒刷新时，字幕没变就不重画（省电）。没识别出字的空行不显示
+struct CaptionFlow: View, Equatable {
+    let captions: [ClassController.CaptionLine]
+    let isPaused: Bool
+    let namesRaw: String
 
-    private var names: [String] { NameMatcher.parse(controller.settings.namesRaw) }
+    private var names: [String] { NameMatcher.parse(namesRaw) }
 
     var body: some View {
+        let shown = captions.filter { !$0.text.isEmpty }
         LazyVStack(alignment: .leading, spacing: 16) {
-            if controller.captions.isEmpty {
-                Text(controller.isPaused ? "录音已暂停" : "等老师开口…")
+            if shown.isEmpty {
+                Text(isPaused ? "录音已暂停" : "等老师开口…")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .padding(.top, 24)
             }
-            let latest = controller.captions.last(where: { $0.fin })?.id
-            ForEach(controller.captions) { line in
+            let latest = shown.last(where: { $0.fin })?.id
+            ForEach(shown) { line in
                 Text(highlighted(line.text))
                     .font(.title3)
                     .lineSpacing(5)
@@ -522,7 +548,7 @@ struct CaptionFlow: View {
     }
 
     private func isCurrent(_ line: ClassController.CaptionLine, latest: String?) -> Bool {
-        if controller.isPaused { return false }
+        if isPaused { return false }
         return !line.fin || line.id == latest
     }
 

@@ -30,11 +30,59 @@ public struct SessionOutline: Codable, Equatable {
     public var text: String
     public var at: Date
     public var upto: Int
+    /// 还没确认并进提纲的定稿（按字幕身份记账，带正文）：上课中优先合并最新、跳过的，下课时按时间补
+    public var pending: [OutlineLine]?
+    /// 下课补记三次仍没补完、请求失败等：提纲标“部分未整理”
+    public var partial: Bool?
+    /// 这份快照已包含到第几条待整理流水（崩溃恢复从它之后重放）
+    public var journalSeq: Int?
+    /// 已并进提纲的最新字幕时间（下课补前面漏掉的内容时要标【补】）
+    public var latestMergedAtMs: Int64?
+    /// 已并进提纲后老师又改口或撤回、还没改进提纲的句子：下次提纲请求顺带更正；下课还剩着就在提纲页总体提示
+    public var fixes: [OutlineFix]?
 
-    public init(text: String, at: Date, upto: Int) {
+    public init(text: String, at: Date, upto: Int, pending: [OutlineLine]? = nil, partial: Bool? = nil,
+                journalSeq: Int? = nil, latestMergedAtMs: Int64? = nil, fixes: [OutlineFix]? = nil) {
         self.text = text
         self.at = at
         self.upto = upto
+        self.pending = pending
+        self.partial = partial
+        self.journalSeq = journalSeq
+        self.latestMergedAtMs = latestMergedAtMs
+        self.fixes = fixes
+    }
+}
+
+/// 已整理进提纲的一句后来被改写或撤回（new 为空是撤回）
+public struct OutlineFix: Codable, Equatable {
+    public var key: String
+    public var atMs: Int64
+    public var old: String
+    public var new: String
+
+    public init(key: String, atMs: Int64, old: String, new: String) {
+        self.key = key
+        self.atMs = atMs
+        self.old = old
+        self.new = new
+    }
+}
+
+/// 待并进提纲的一句定稿。key 是字幕身份（同一句修订时不变），seq 只用来推进 upto
+public struct OutlineLine: Codable, Equatable {
+    public var key: String
+    public var seq: Int
+    public var atMs: Int64
+    public var text: String
+    public var movie: Bool
+
+    public init(key: String, seq: Int, atMs: Int64, text: String, movie: Bool) {
+        self.key = key
+        self.seq = seq
+        self.atMs = atMs
+        self.text = text
+        self.movie = movie
     }
 }
 
@@ -396,5 +444,156 @@ public enum MarksExporter {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(doc)
+    }
+}
+
+
+// MARK: - 提纲待整理的流水（崩溃恢复用）
+
+/// 待整理变化的一条流水，边上课边追加写盘。按字幕身份重放新增、修订、撤回和已整理，
+/// 不依赖只记首次定稿的字幕文件，也不按正文去重。seq 连续递增，和提纲快照里的 journalSeq 对得上
+public struct OutlineJournalEntry: Codable, Equatable {
+    public static let version = 1
+    public var v: Int
+    public var seq: Int?
+    /// put：新增或修订；del：撤回、退回未定稿；merged：已并进提纲
+    public var op: String
+    public var line: OutlineLine?
+    public var key: String?
+    public var keys: [String]?
+    public var latest: Int64?
+
+    public static func put(_ line: OutlineLine) -> OutlineJournalEntry {
+        OutlineJournalEntry(v: version, op: "put", line: line)
+    }
+    public static func del(_ key: String) -> OutlineJournalEntry {
+        OutlineJournalEntry(v: version, op: "del", key: key)
+    }
+    public static func merged(_ keys: [String], latest: Int64?) -> OutlineJournalEntry {
+        OutlineJournalEntry(v: version, op: "merged", keys: keys, latest: latest)
+    }
+}
+
+/// 待整理的账：还没并进提纲的句子、已并进的身份、已并进的最新时间
+public struct OutlineLedger: Equatable {
+    public var pending: [String: OutlineLine] = [:]
+    public var merged: Set<String> = []
+    public var latestMergedAtMs: Int64?
+    /// 出现过的最大字幕序号：恢复后新字幕从它之后编号，不和积压撞号
+    public var maxSeq: Int = 0
+    /// 从快照起连续用上的最后一条流水序号：快照只声明到这里
+    public var journalSeq: Int = 0
+    /// 读到过的最大流水序号（用没用上都算）：新流水从它之后编号，不和旧号重复
+    public var maxJournalSeq: Int = 0
+    /// 流水完整可信。中间缺号、坏记录、不认识的版本都记为不可信：缺的那部分已无法重建，
+    /// 后面完整的记录照样按身份用上，调用方按字幕文件补缺口之后的内容，并一直标“部分未整理”
+    public var trusted = true
+    /// 连续用上的部分里最新的字幕时间（不可信时从这之后按字幕文件补）
+    public var lastAtMs: Int64?
+    /// 读到了上一版（没有序号）的流水并已按原顺序重放：调用方要存一份带序号的快照，完成迁移
+    public var migratedLegacy = false
+
+    public init() {}
+
+    /// 用上一条记录。坏记录（缺正文的 put、缺身份的 del、未知操作、不认识的版本）不用，返回 false
+    @discardableResult
+    public mutating func apply(_ e: OutlineJournalEntry) -> Bool {
+        guard e.v == OutlineJournalEntry.version else { return false }
+        switch e.op {
+        case "put":
+            guard let line = e.line else { return false }
+            maxSeq = max(maxSeq, line.seq)
+            if !merged.contains(line.key) { pending[line.key] = line }
+        case "del":
+            guard let key = e.key else { return false }
+            pending[key] = nil
+        case "merged":
+            guard let keys = e.keys else { return false }
+            for key in keys {
+                pending[key] = nil
+                merged.insert(key)
+            }
+            if let t = e.latest { latestMergedAtMs = max(latestMergedAtMs ?? t, t) }
+        default:
+            return false
+        }
+        return true
+    }
+
+    /// 从提纲快照出发，重放它之后的流水。写到一半的坏行跳过；序号不大于快照的（哪个版本都一样）跳过。
+    /// 缺号、坏记录、不认识的版本：标不可信，journalSeq 停在最后连续用上的那条，后面完整的记录照样按身份用上。
+    /// 上一版没有序号的流水：没有新版快照时按原顺序重放（迁移）；有新版快照说明已经迁移过，跳过。
+    /// 没有快照也没有一条能读的流水返回 nil（更早版本上的课）
+    public static func replay(_ lines: [String], base: SessionOutline? = nil) -> OutlineLedger? {
+        var ledger = OutlineLedger()
+        let snap = base?.journalSeq
+        for line in base?.pending ?? [] {
+            ledger.pending[line.key] = line
+            ledger.maxSeq = max(ledger.maxSeq, line.seq)
+        }
+        ledger.latestMergedAtMs = base?.latestMergedAtMs
+        ledger.journalSeq = snap ?? 0
+        ledger.maxJournalSeq = ledger.journalSeq
+        var any = snap != nil
+        let decoder = JSONDecoder()
+        for raw in lines {
+            guard let data = raw.data(using: .utf8),
+                  let e = try? decoder.decode(OutlineJournalEntry.self, from: data) else { continue }
+            guard let seq = e.seq else {
+                if snap == nil {
+                    any = true
+                    ledger.migratedLegacy = true
+                    if ledger.apply(e) {
+                        if let t = e.line?.atMs { ledger.lastAtMs = max(ledger.lastAtMs ?? t, t) }
+                    } else {
+                        ledger.trusted = false
+                    }
+                }
+                continue
+            }
+            any = true
+            ledger.maxJournalSeq = max(ledger.maxJournalSeq, seq)
+            if seq <= ledger.journalSeq { continue }
+            let contiguous = ledger.trusted && seq == ledger.journalSeq + 1
+            guard ledger.apply(e) else {
+                ledger.trusted = false
+                continue
+            }
+            if contiguous {
+                ledger.journalSeq = seq
+                if let t = e.line?.atMs { ledger.lastAtMs = max(ledger.lastAtMs ?? t, t) }
+            } else {
+                ledger.trusted = false
+            }
+        }
+        return any ? ledger : nil
+    }
+}
+
+
+/// 追加写的流水文件（一行一条）。上次写到一半崩溃、末尾没有换行时先补换行，新记录独立起行，
+/// 不和坏尾拼成一行被一起丢掉；末尾那条若完整（只缺换行）照样能读
+public enum JournalFile {
+    public static func append(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path), !fm.createFile(atPath: url.path, contents: nil) {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let fh = try FileHandle(forUpdating: url)
+        defer { try? fh.close() }
+        let end = try fh.seekToEnd()
+        var out = data
+        if end > 0 {
+            try fh.seek(toOffset: end - 1)
+            if try fh.read(upToCount: 1) != Data([0x0A]) { out.insert(0x0A, at: 0) }
+            _ = try fh.seekToEnd()
+        }
+        try fh.write(contentsOf: out)
+    }
+
+    /// 按行读出（坏行留给调用方跳过）
+    public static func lines(at url: URL) -> [String] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
     }
 }

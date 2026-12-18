@@ -1,8 +1,9 @@
 import SwiftUI
 
 // 上课页底部：拍投影（圆，单手够得着）/ 刚讲了啥 / 帮我答（系统蓝，最大）。三个分开的玻璃控件。
-// 断网时刚讲了啥、帮我答变灰（重连中不算断网），拍投影照常；正在出答案或有没看的点名答案时主按钮是「看答案」，
-// 断网也能点；暂停录音时主按钮换成红色「继续录音」。
+// 断网时帮我答变灰（重连中不算断网），拍投影照常；正在出答案或有没看的点名答案时主按钮是「看答案」，
+// 断网也能点，被点名的答案用橙色；暂停或录音中断时主按钮换成蓝色「继续录音」，拍照和「刚讲了啥」照常能用
+// （只总结已录的内容）。
 
 struct ClassControlBar: View {
     @ObservedObject var controller: ClassController
@@ -11,6 +12,11 @@ struct ClassControlBar: View {
     /// 主按钮此刻是「看答案」：只打开已有答案，不发新请求
     private var showsAnswer: Bool {
         controller.isAsking || ui.answerUnseen
+    }
+
+    /// 被点名的答案：「看答案」用橙色
+    private var rollcallAnswer: Bool {
+        ui.answerUnseen || (controller.isAsking && controller.answerIsRollcall)
     }
 
     var body: some View {
@@ -26,7 +32,7 @@ struct ClassControlBar: View {
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
                 .accessibilityLabel("拍投影")
-                .disabled(!controller.canAskNow)
+                .disabled(!controller.canTakePhoto)
 
                 Button {
                     controller.recap()
@@ -37,7 +43,7 @@ struct ClassControlBar: View {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.capsule)
-                .disabled(!controller.canStartAsk)
+                .disabled(!controller.canRecap)
 
                 if controller.isPaused {
                     Button {
@@ -49,7 +55,6 @@ struct ClassControlBar: View {
                     }
                     .buttonStyle(.glassProminent)
                     .buttonBorderShape(.capsule)
-                    .tint(.red)
                     .disabled(controller.statusText == "恢复中")
                 } else {
                     Button {
@@ -61,6 +66,7 @@ struct ClassControlBar: View {
                     }
                     .buttonStyle(.glassProminent)
                     .buttonBorderShape(.capsule)
+                    .tint(showsAnswer && rollcallAnswer ? Color.orange : Color.accentColor)
                     .disabled(!showsAnswer && !controller.canStartAsk)
                 }
             }
@@ -83,7 +89,8 @@ private func mainAction(controller: ClassController, ui: ClassUI) {
 // MARK: 上课附属条
 
 // 收起上课页后，标签栏上方的附属条：左边图标 + 课名 + 一行状态，点一下回到上课页；右边一个按钮。
-// 同一时间只显示一种状态，优先级：下课倒计时 > 录音异常 > 点名 > 平常。
+// 同一时间只显示一种状态，优先级：录音中断 > 下课倒计时 > 其他异常 > 点名 > 平常。
+// 平常只一行「世界通史 · 45:12」；倒计时第一行「58 秒后停止并保存」，第二行课名。
 
 struct ClassAccessory: View {
     @ObservedObject var controller: ClassController
@@ -111,13 +118,14 @@ struct ClassAccessory: View {
                 HStack(spacing: 10) {
                     icon(current)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(controller.displayTitle)
-                            .font(.subheadline.weight(.semibold))
+                        Text(headline(current))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
                             .lineLimit(1)
-                        if placement != .inline {
-                            Text(subtitle(current))
+                            .truncationMode(.tail)
+                        if placement != .inline, let sub = secondLine(current) {
+                            Text(sub)
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary.opacity(0.7))
                                 .lineLimit(1)
                         }
                     }
@@ -127,6 +135,7 @@ struct ClassAccessory: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(controller.displayTitle)，\(subtitle(current))，回到上课页")
+            .accessibilityHint("回到上课页")
 
             trailingButton(current)
         }
@@ -142,13 +151,13 @@ struct ClassAccessory: View {
     }
 
     private func state(now: Date) -> Status {
-        // 倒计时最先：录音 60 秒内就要停，延长入口必须一直在（暂停时不会倒数，录音停了的提示不受影响）
+        // 录音中断最先（已中断就不会倒数）；倒计时其次：录音 60 秒内就要停，延长入口必须一直在
+        if controller.recordingStopped { return .problem(controller.recordingSubtitle) }
         if let remain = ui.endRemaining(now: now) { return .countdown(remain) }
-        if controller.recordingStopped { return .problem("录音停了 · 点这里处理") }
         if !controller.errorText.isEmpty {
             if controller.micDenied { return .problem("请允许使用麦克风 · 点这里处理") }
-            if controller.hasConfigError { return .problem("连不上字幕服务 · 点这里处理") }
-            if controller.isPaused { return .problem("没能继续录音 · 点这里处理") }
+            if controller.hasConfigError { return .problem("字幕连接失败 · 录音仍在继续") }
+            if controller.isPaused { return .problem("暂时无法继续录音 · 点这里查看") }
             return .problem("出了点问题 · 点这里查看")
         }
         if hasPendingRollcall { return .rollcall(ui.rollcallState(controller)) }
@@ -167,7 +176,33 @@ struct ClassAccessory: View {
         case .normal:
             Image(systemName: "waveform")
                 .foregroundStyle(controller.isPaused ? Color.secondary : Color.red)
-                .symbolEffect(.variableColor.iterative, isActive: controller.isRunning && !controller.isPaused)
+                .symbolEffect(.variableColor.iterative, isActive: controller.hearsVoice)
+        }
+    }
+
+    /// 第一行：倒计时写秒数，平常写「课名 · 时长」，其余写课名
+    private func headline(_ state: Status) -> String {
+        switch state {
+        case .countdown(let remain):
+            return remain == 0 && ui.photoBusySince != nil ? "正在保存照片" : "\(remain) 秒后停止并保存"
+        case .normal:
+            if controller.isPaused { return controller.displayTitle }
+            return "\(controller.displayTitle) · \(recordingClock(controller.elapsedSeconds))"
+        default:
+            return controller.displayTitle
+        }
+    }
+
+    /// 第二行：平常（录音中）只有一行，没有第二行
+    private func secondLine(_ state: Status) -> String? {
+        switch state {
+        case .countdown:
+            return controller.displayTitle
+        case .normal:
+            if controller.isPaused { return controller.recordingSubtitle }
+            return controller.captionLinkNote
+        default:
+            return subtitle(state)
         }
     }
 
@@ -182,10 +217,9 @@ struct ClassAccessory: View {
             case .failed: return "可能点到你 · 没拿到答案"
             }
         case .countdown(let remain):
-            return remain == 0 && ui.photoBusySince != nil ? "正在保存照片" : "\(remain) 秒后停止录音"
+            return remain == 0 && ui.photoBusySince != nil ? "正在保存照片" : "\(remain) 秒后停止并保存"
         case .normal:
-            if controller.isOffline { return "离线 · \(controller.recordingSubtitle)" }
-            if controller.isReconnecting { return "重连中 · \(controller.recordingSubtitle)" }
+            if let note = controller.captionLinkNote { return "\(controller.recordingSubtitle) · \(note)" }
             return controller.recordingSubtitle
         }
     }
@@ -204,9 +238,10 @@ struct ClassAccessory: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
+            .tint(.orange)
             .fontWeight(.semibold)
         case .countdown:
-            Button("延长 10 分") {
+            Button("延长 10 分钟") {
                 let newEnd = ui.extendClass(controller)
                 controller.showToast("已延长到 \(hourMinute.string(from: newEnd))")
             }
@@ -218,11 +253,13 @@ struct ClassAccessory: View {
                 resumeButton
             } else {
                 let showsAnswer = controller.isAsking || ui.answerUnseen
+                let rollcall = ui.answerUnseen || (controller.isAsking && controller.answerIsRollcall)
                 Button(showsAnswer ? "看答案" : "帮我答") {
                     mainAction(controller: controller, ui: ui)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
+                .tint(showsAnswer && rollcall ? Color.orange : Color.accentColor)
                 .fontWeight(.semibold)
                 .disabled(!showsAnswer && !controller.canStartAsk)
             }
@@ -235,7 +272,6 @@ struct ClassAccessory: View {
         }
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.capsule)
-        .tint(.red)
         .fontWeight(.semibold)
         .disabled(controller.statusText == "恢复中")
     }

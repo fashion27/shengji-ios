@@ -22,7 +22,7 @@ public struct NDJSONLineDecoder {
             }
             if lineEnd > searchStart {
                 let slice = buffer[searchStart..<lineEnd]
-                let text = String(decoding: slice, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = Self.decode(slice)
                 if !text.isEmpty {
                     lines.append(text)
                 }
@@ -49,9 +49,16 @@ public struct NDJSONLineDecoder {
             end = buffer.index(before: end)
         }
         guard end > buffer.startIndex else { return [] }
-        let text = String(decoding: buffer[buffer.startIndex..<end], as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Self.decode(buffer[buffer.startIndex..<end])
         return text.isEmpty ? [] : [text]
+    }
+
+    /// 非法 UTF-8 的行不替换成 �：交给 AskStreamEvent 当损坏记录，整次请求失败
+    public static let corruptLine = "\u{0}corrupt"
+
+    private static func decode(_ slice: Data) -> String {
+        guard let s = String(data: Data(slice), encoding: .utf8) else { return corruptLine }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public mutating func reset() {

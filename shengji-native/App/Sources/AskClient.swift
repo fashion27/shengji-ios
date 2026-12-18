@@ -21,6 +21,8 @@ struct RelayHealthInfo: Equatable {
     var outline = false
     var schedule = false
     var sync = false
+    /// 中转支持深想（kind=deep）。旧中转没有这个字段
+    var deep = false
 }
 
 /// 负责与中转 /health、/ask（NDJSON 流式）通信。
@@ -64,7 +66,8 @@ final class AskClient {
             gate: (dict["gate"] as? Bool) ?? false,
             outline: (dict["outline"] as? Bool) ?? false,
             schedule: (dict["schedule"] as? Bool) ?? false,
-            sync: (dict["sync"] as? Bool) ?? false
+            sync: (dict["sync"] as? Bool) ?? false,
+            deep: (dict["deep"] as? Bool) ?? false
         )
     }
 

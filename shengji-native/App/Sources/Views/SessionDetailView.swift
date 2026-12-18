@@ -10,7 +10,17 @@ import UIKit
 struct SessionDetailView: View {
     @ObservedObject var controller: ClassController
     @ObservedObject var ui: ClassUI
-    let session: ClassSession
+    /// 进来时的那份；之后按课程 ID 取最新存档（课末补记写盘后页面跟着更新）
+    private let initial: ClassSession
+    private var session: ClassSession {
+        controller.historySessions.first(where: { $0.id == initial.id }) ?? initial
+    }
+
+    init(controller: ClassController, ui: ClassUI, session: ClassSession) {
+        self.controller = controller
+        self.ui = ui
+        self.initial = session
+    }
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var player = SessionPlayer()
@@ -56,6 +66,7 @@ struct SessionDetailView: View {
     private var qaMarks: [(offset: Int, element: Mark)] { indexedMarks.filter { $0.element.kind != "recap" } }
     private var recapMarks: [(offset: Int, element: Mark)] { indexedMarks.filter { $0.element.kind == "recap" } }
     private var outlineItems: [OutlineItem] { session.outline.flatMap { parseOutline($0.text)?.items } ?? [] }
+    private var outlinePartial: Bool { session.outline?.partial == true }
     private var hasGaps: Bool { !StudyGapAudio.gaps(in: session).isEmpty }
 
     private var markers: [PlayerMarker] {
@@ -84,9 +95,10 @@ struct SessionDetailView: View {
                 .padding(.vertical, 6)
             }
 
-            if !outlineItems.isEmpty || hasTranscript || hasGaps {
+            if !outlineItems.isEmpty || outlinePartial || hasTranscript || hasGaps {
                 Section {
-                    if !outlineItems.isEmpty {
+                    // 下课补记没补完、甚至一份提纲都没出来时也给入口，提示才看得到
+                    if !outlineItems.isEmpty || outlinePartial {
                         childRow("提纲", systemImage: "list.bullet") { child = .outline }
                     }
                     if hasTranscript {
@@ -164,6 +176,8 @@ struct SessionDetailView: View {
                     OutlineView(
                         items: outlineItems,
                         title: title,
+                        partial: outlinePartial,
+                        unfixed: session.ended ? (session.outline?.fixes?.count ?? 0) : 0,
                         offset: { playbackOffset(forElapsed: $0.a * 60, in: session, skipping: player.skippedFiles) }
                     ) { sec in player.seek(to: Double(sec)) }
                 case .transcript:
@@ -324,6 +338,10 @@ struct SessionDetailView: View {
 struct OutlineView: View {
     let items: [OutlineItem]
     let title: String
+    /// 下课补记没补完：有一段字幕还没整理进提纲
+    var partial = false
+    /// 下课时还有几处老师改口或撤回的内容没改进提纲（课上不提示，下课还剩着才提示）
+    var unfixed = 0
     /// 提纲条目在播放器里的位置（秒），已扣掉课间暂停
     let offset: (OutlineItem) -> Int
     let onSeek: (Int) -> Void
@@ -331,7 +349,32 @@ struct OutlineView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        List(Array(items.enumerated()), id: \.offset) { _, item in
+        List {
+            if partial {
+                // 未定稿的最后一句可能只在待整理里，不承诺完整字幕一定有它
+                Label(items.isEmpty ? "这节课的提纲没整理出来：下课补记没有完成，已定稿的字幕可在完整字幕里查看"
+                                    : "部分未整理：有一段字幕没来得及并进提纲，已定稿的部分可在完整字幕里查看",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            if unfixed > 0 {
+                Label("有 \(unfixed) 处老师后来改口或撤回的内容没来得及改进提纲，以完整字幕为准",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                row(item)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("提纲")
+        .navigationSubtitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func row(_ item: OutlineItem) -> some View {
             Button {
                 onSeek(offset(item))
                 dismiss()
@@ -353,11 +396,6 @@ struct OutlineView: View {
                 .padding(.vertical, 2)
             }
             .tint(.primary)
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("提纲")
-        .navigationSubtitle(title)
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
