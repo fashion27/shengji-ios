@@ -72,6 +72,17 @@ jobs:
             xcrun simctl io "$UDID" screenshot "shots/$s.png"
           done
           ls -l shots
+      - name: Print screenshots into the log (for environments that cannot download artifacts)
+        run: |
+          mkdir -p jpg
+          for f in shots/*.png; do
+            sips -s format jpeg -s formatOptions 80 "$f" --out "jpg/$(basename "${f%.png}").jpg" >/dev/null
+          done
+          tar -czf shots.tgz -C jpg .
+          ls -l shots.tgz
+          echo "=====SHOTS-BEGIN====="
+          base64 -i shots.tgz | fold -w 8000
+          echo "=====SHOTS-END====="
       - uses: actions/upload-artifact@v4
         with:
           name: ShengjiVerify-screenshots
