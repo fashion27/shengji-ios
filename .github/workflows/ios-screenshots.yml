@@ -1,0 +1,80 @@
+name: iOS Screenshots (demo data)
+# Manual only. Builds a simulator app, stages fake demo scenes (-SJDemoScene) and
+# uploads screenshots as an artifact. No relay, no recording, no network config.
+# Read-only: nothing is committed back to the repository.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-screenshots
+  cancel-in-progress: true
+jobs:
+  shots:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: shengji-native
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 生成工程并编译模拟器版本
+        run: |
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -quiet -project ShengjiVerify.xcodeproj -scheme ShengjiVerify \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: 启动模拟器
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          ios = sorted((k for k in d if "iOS" in k), reverse=True)
+          for k in ios:
+              for dev in d[k]:
+                  if dev["name"].startswith("iPhone") and "Pro" in dev["name"] and "Max" not in dev["name"]:
+                      print(dev["udid"]); sys.exit()
+          for k in ios:
+              for dev in d[k]:
+                  if dev["name"].startswith("iPhone"):
+                      print(dev["udid"]); sys.exit()
+          ')
+          test -n "$UDID"
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID"
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/ShengjiVerify.app
+          for p in camera microphone notifications photos-add; do
+            xcrun simctl privacy "$UDID" grant "$p" app.shengji.verify || true
+          done
+      - name: 逐个场景截图
+        run: |
+          mkdir -p shots
+          APP=build/Build/Products/Debug-iphonesimulator/ShengjiVerify.app
+          for s in normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove; do
+            # 每个场景重装一次：清掉上一个场景留下的本机数据，截图才稳定
+            xcrun simctl terminate "$UDID" app.shengji.verify || true
+            xcrun simctl uninstall "$UDID" app.shengji.verify || true
+            xcrun simctl install "$UDID" "$APP"
+            for p in camera microphone notifications photos-add; do
+              xcrun simctl privacy "$UDID" grant "$p" app.shengji.verify || true
+            done
+            xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$s"
+            sleep 8
+            xcrun simctl io "$UDID" screenshot "shots/$s.png"
+          done
+          ls -l shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengjiVerify-screenshots
+          path: shengji-native/shots/*.png
+          if-no-files-found: error
+          retention-days: 14
