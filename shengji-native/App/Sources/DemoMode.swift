@@ -105,6 +105,7 @@ struct DemoRootView: View {
 
         switch scene {
         case .normal:
+            if sjDiag("delay") { try? await Task.sleep(for: .seconds(2)) }
             ui.showClass = true
         case .saveFailedHome, .saveFailedAudio:
             // 直接摆出下课后保存失败的样子：不调用 endClass，不写本机存储

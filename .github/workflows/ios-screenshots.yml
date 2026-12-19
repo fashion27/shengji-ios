@@ -91,6 +91,11 @@ jobs:
             echo "$OUT"
             PID=$(echo "$OUT" | awk '{print $NF}')
             sleep 8
+            if [ "${{ inputs.diagnose }}" = "2" ]; then
+              echo "=====CPU $s t8: $(ps -o %cpu= -p "$PID")"
+              sleep 12; echo "=====CPU $s t20: $(ps -o %cpu= -p "$PID")"
+              sleep 20; echo "=====CPU $s t40: $(ps -o %cpu= -p "$PID")"
+            fi
             if [ "${{ inputs.diagnose }}" = "1" ]; then
               echo "=====DIAG $s cpu: $(ps -o %cpu= -p "$PID")"
               sample "$PID" 3 -file "diag-$s.txt" >/dev/null 2>&1 || true
