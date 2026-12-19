@@ -96,8 +96,18 @@ struct ClassBarView: View {
 
             HStack(spacing: 8) {
                 leftButton(model: model)
-                centerArea(model: model, elapsed: elapsed, isRollcall: isRollcall)
-                trailingButtons(model: model, isRollcall: isRollcall)
+                if inAccessory, let remain = model.floatingCountdown {
+                    // 小条里放不下浮层：倒计时时中间写剩几秒，右边换成 +10（在别的标签页也能延长）
+                    Text(countdownText(remain))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    extendButton
+                } else {
+                    centerArea(model: model, elapsed: elapsed, isRollcall: isRollcall)
+                    trailingButtons(model: model, isRollcall: isRollcall)
+                }
             }
             .padding(.horizontal, inAccessory ? 4 : 8)
             .padding(.vertical, inAccessory ? 0 : 7)
@@ -140,14 +150,30 @@ struct ClassBarView: View {
         return Color(red: 0.13, green: 0.10, blue: 0.09).opacity(0.94)
     }
 
+    private func countdownText(_ remain: Int) -> String {
+        remain == 0 && ui.photoBusySince != nil ? "正在保存照片" : "\(remain) 秒后停止并保存"
+    }
+
     private func countdownRow(remain: Int) -> some View {
-        let photo = remain == 0 && ui.photoBusySince != nil
-        return HStack(spacing: 12) {
-            Text(photo ? "正在保存照片" : "\(remain) 秒后停止并保存")
+        HStack(spacing: 12) {
+            Text(countdownText(remain))
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
                 .lineLimit(1)
             Spacer(minLength: 8)
+            extendButton
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background(Color(red: 0.14, green: 0.11, blue: 0.10).opacity(0.95), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+        )
+    }
+
+    private var extendButton: some View {
             Button {
                 let newEnd = ui.extendClass(controller)
                 controller.showToast("已延长到 \(hourMinute.string(from: newEnd))")
@@ -165,15 +191,6 @@ struct ClassBarView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("延长 10 分钟")
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
-        .background(Color(red: 0.14, green: 0.11, blue: 0.10).opacity(0.95), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
-        )
     }
 
     // MARK: 左键（轻点暂停/继续，按住下课）

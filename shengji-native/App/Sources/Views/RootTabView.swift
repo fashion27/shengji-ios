@@ -48,8 +48,8 @@ struct RootTabView: View {
                 SearchView(controller: controller, ui: ui)
             }
         }
-        .tabBarMinimizeBehavior(sjDiag("min") ? .automatic : .onScrollDown)
-        .tabViewBottomAccessory(isEnabled: !sjDiag("acc") && controller.isInClass && !(ui.showClass && selection == .classroom)) {
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory(isEnabled: controller.isInClass && !(ui.showClass && selection == .classroom)) {
             ClassAccessory(controller: controller, ui: ui)
         }
         .modifier(ClassModals(controller: controller, ui: ui, active: true))

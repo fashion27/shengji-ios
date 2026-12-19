@@ -34,7 +34,7 @@ struct InClassView: View {
                 classroomScreen
             }
         }
-        .toolbar(sjDiag("tab") ? .automatic : .hidden, for: .tabBar)
+        .toolbar(.hidden, for: .tabBar)
         // 下课后录音没存好：不让返回，免得报警一闪就被带走（课次没存上、录音已存好时可以回首页）
         .navigationBarBackButtonHidden(!controller.isInClass && controller.saveFailure == .audio)
         .onChange(of: controller.isPaused) { _, paused in
@@ -62,7 +62,6 @@ struct InClassView: View {
     private var classroomScreen: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                if !sjDiag("header") {
                 ClassHeader(
                     controller: controller,
                     subtitle: ui.classEndLabel(for: controller) ?? controller.recordingSubtitle,
@@ -70,7 +69,6 @@ struct InClassView: View {
                     palette: palette,
                     compact: headerCompact
                 )
-                }
 
                 ScrollView {
                     CaptionFlow(captions: controller.captions, isPaused: controller.isPaused,
@@ -80,7 +78,7 @@ struct InClassView: View {
                         .padding(.top, 12)
                     Color.clear.frame(height: 1).id(Self.bottomID)
                 }
-                .defaultScrollAnchor(sjDiag("anchor") ? nil : .bottom)
+                .defaultScrollAnchor(.bottom)
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onScrollPhaseChange { _, phase in
                     userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
@@ -117,7 +115,7 @@ struct InClassView: View {
                     StudyVoice.say(line.text)
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if !sjDiag("status") { statusLayers }
+                    statusLayers
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 10) {
@@ -131,7 +129,7 @@ struct InClassView: View {
                             .font(.subheadline.weight(.semibold))
                             .buttonStyle(.glass)
                         }
-                        if !sjDiag("bar") { ClassBarView(
+                        ClassBarView(
                             controller: controller,
                             ui: ui,
                             place: .classPage,
@@ -142,7 +140,7 @@ struct InClassView: View {
                                     proxy.scrollTo(Self.bottomID, anchor: .bottom)
                                 }
                             }
-                        ) }
+                        )
                     }
                 }
             }
@@ -242,11 +240,7 @@ struct InClassView: View {
                 if ui.hasPendingRollcall(controller) {
                     RollcallBar(controller: controller, ui: ui)
                 }
-                // 倒计时放第一：60 秒内就要停，延长入口必须最先看到
-                let countdown = countdownBanner(now: context.date)
-                if let countdown {
-                    countdown
-                }
+                // 下课倒计时和延长按钮在录音条上方的浮层里（F1），这里不再重复显示；暗屏待机没有录音条，仍在顶部显示
                 let topBanner = banner(now: context.date)
                 if let topBanner {
                     topBanner
@@ -499,6 +493,8 @@ struct StatusBanner: View {
                     if prominent {
                         Button(action: perform) { label }
                             .buttonStyle(.borderedProminent)
+                            // 上课页整页 tint 是白色，醒目按钮会变成白底白字
+                            .tint(Color.accentColor)
                     } else {
                         Button(action: perform) { label }
                             .buttonStyle(.bordered)

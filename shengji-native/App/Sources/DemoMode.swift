@@ -5,9 +5,6 @@ import SwiftUI
 // 启动参数带 `-SJDemoScene <名字>` 时，不连中转、不录音，用假数据直接摆出某个上课界面；
 // 正常点图标打开 App 不会带这个参数，完全不受影响。
 
-/// 临时诊断开关（只在公开仓临时分支）
-func sjDiag(_ k: String) -> Bool { (UserDefaults.standard.string(forKey: "SJDiag") ?? "").contains(k) }
-
 enum DemoScene: String, CaseIterable {
     /// 上课页：平常（在讲主题）
     case normal
@@ -105,7 +102,6 @@ struct DemoRootView: View {
 
         switch scene {
         case .normal:
-            if sjDiag("delay") { try? await Task.sleep(for: .seconds(2)) }
             ui.showClass = true
         case .saveFailedHome, .saveFailedAudio:
             // 直接摆出下课后保存失败的样子：不调用 endClass，不写本机存储
