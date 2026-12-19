@@ -392,4 +392,70 @@ final class N1CoreTests: XCTestCase {
         matcher.updateNames(["张三", "王五", "李四"])
         XCTAssertEqual(matcher.feed(key: "1:5", text: "李四来说说", fin: true, now: t0.addingTimeInterval(6)), "李四")
     }
+
+    // MARK: - SessionPart.writeFailed 编解码
+
+    func testLegacySessionJSONWithoutWriteFailedDecodesAsFalse() throws {
+        let json = """
+        {
+          "id": "s_legacy",
+          "title": "高等数学",
+          "startedAt": 1765440000000,
+          "parts": [
+            {
+              "idx": 0,
+              "startedAt": 1765440000000,
+              "endedAt": 1765440600000,
+              "file": "p1.m4a",
+              "bytes": 12345
+            }
+          ],
+          "marks": [],
+          "pauses": [],
+          "ended": true
+        }
+        """
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .millisecondsSince1970
+        let decoded = try dec.decode(ClassSession.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.title, "高等数学")
+        XCTAssertEqual(decoded.parts.count, 1)
+        XCTAssertEqual(decoded.parts[0].bytes, 12345)
+        XCTAssertNil(decoded.parts[0].writeFailed)
+        XCTAssertFalse(decoded.parts[0].writeFailed == true)
+    }
+
+    func testSessionPartWriteFailedRoundTrip() throws {
+        let t0 = Date(timeIntervalSince1970: 1_765_440_000)
+        let session = ClassSession(
+            id: "s_wf",
+            title: "高等数学",
+            startedAt: t0,
+            parts: [
+                SessionPart(idx: 0, startedAt: t0, endedAt: t0.addingTimeInterval(600), file: "p1.m4a", bytes: 1000),
+                SessionPart(idx: 1, startedAt: t0.addingTimeInterval(600), endedAt: t0.addingTimeInterval(900), file: "p2.m4a", bytes: 2000, writeFailed: false),
+                SessionPart(idx: 2, startedAt: t0.addingTimeInterval(900), endedAt: t0.addingTimeInterval(1200), file: "p3.m4a", bytes: 0, writeFailed: true),
+            ],
+            ended: true
+        )
+
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .millisecondsSince1970
+        let data = try enc.encode(session)
+
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rawParts = try XCTUnwrap(obj["parts"] as? [[String: Any]])
+        XCTAssertEqual(rawParts.count, 3)
+        XCTAssertNil(rawParts[0]["writeFailed"])
+        XCTAssertEqual(rawParts[1]["writeFailed"] as? Bool, false)
+        XCTAssertEqual(rawParts[2]["writeFailed"] as? Bool, true)
+
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .millisecondsSince1970
+        let decoded = try dec.decode(ClassSession.self, from: data)
+        XCTAssertEqual(decoded, session)
+        XCTAssertNil(decoded.parts[0].writeFailed)
+        XCTAssertEqual(decoded.parts[1].writeFailed, false)
+        XCTAssertEqual(decoded.parts[2].writeFailed, true)
+    }
 }

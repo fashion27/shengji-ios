@@ -58,7 +58,7 @@ extension ClassController {
 
     /// 标题下的副标题：「录音中 32:15」「已暂停 · 已录 32:15」「录音中断 · 已录 32:15」。字幕状态由界面另加
     var recordingSubtitle: String {
-        if session == nil, endFailure != nil { return "已下课" }
+        if session == nil { return "已下课" }
         if recordingStopped { return "录音中断 · 已录 \(recordingClock(elapsedSeconds))" }
         if audioInterrupted { return "录音中断 · 等待恢复 · 已录 \(recordingClock(elapsedSeconds))" }
         if isPaused { return "已暂停 · 已录 \(recordingClock(elapsedSeconds))" }

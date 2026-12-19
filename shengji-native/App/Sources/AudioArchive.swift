@@ -10,6 +10,7 @@ final class AudioArchive {
     private var file: AVAudioFile?
     private var currentURL: URL?
     private var samplesWritten: Int = 0
+    private var receivedSamples = false
     private var lastWriteError: String?
 
     private static let outputSettings: [String: Any] = [
@@ -40,6 +41,7 @@ final class AudioArchive {
             self.file = audioFile
             self.currentURL = url
             self.samplesWritten = 0
+            self.receivedSamples = false
             self.lastWriteError = nil
         }
     }
@@ -58,16 +60,16 @@ final class AudioArchive {
         closePartWithStatus().bytes
     }
 
-    /// 同步排空缓冲并关段，同时返回本段是否发生过写入失败。
-    func closePartWithStatus() -> (bytes: Int, writeFailed: Bool) {
+    /// 同步排空缓冲并关段，同时返回本段是否发生过写入失败、是否收到过样本。
+    func closePartWithStatus() -> (bytes: Int, writeFailed: Bool, receivedSamples: Bool) {
         queue.sync {
-            let bytes = closePartLocked()
-            return (bytes, lastWriteError != nil)
+            closePartLocked()
         }
     }
 
     private func writeLocked(_ samples: [Int16]) {
         guard let file else { return }
+        receivedSamples = true
         let format = file.processingFormat
         let count = samples.count
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
@@ -103,25 +105,38 @@ final class AudioArchive {
         }
     }
 
-    private func closePartLocked() -> Int {
+    private func closePartLocked() -> (bytes: Int, writeFailed: Bool, receivedSamples: Bool) {
+        let hadError = lastWriteError != nil
         guard let url = currentURL else {
             file = nil
             samplesWritten = 0
-            return 0
+            receivedSamples = false
+            lastWriteError = nil
+            return (0, hadError, false)
         }
         let written = samplesWritten
+        let hadSamples = receivedSamples
         // 必须在 autoreleasepool 内清空引用以立即触发 ExtAudioFileDispose 写入 moov atom
         autoreleasepool {
             self.file = nil
         }
         self.currentURL = nil
         self.samplesWritten = 0
+        self.receivedSamples = false
+        self.lastWriteError = nil
 
+        // 只有“一个样本都没收到”的段，才是可以跳过的正常空段
+        if !hadSamples {
+            try? FileManager.default.removeItem(at: url)
+            return (0, hadError, false)
+        }
         if written == 0 {
             try? FileManager.default.removeItem(at: url)
-            return 0
+            return (0, true, true)
         }
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return (attrs?[.size] as? Int) ?? 0
+        let bytes = (attrs?[.size] as? Int) ?? 0
+        let failed = hadError || bytes == 0
+        return (bytes, failed, true)
     }
 }

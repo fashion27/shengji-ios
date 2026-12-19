@@ -15,7 +15,7 @@ extension ClassBarInput {
         } else if controller.recordingStopped {
             phase = .interrupted(reason: nil)
         } else if controller.audioInterrupted {
-            phase = .interrupted(reason: "等待恢复")
+            phase = .resuming
         } else if controller.isPaused {
             phase = controller.statusText == "恢复中" ? .resuming : .paused
         } else {

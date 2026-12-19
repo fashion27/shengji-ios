@@ -6,13 +6,23 @@ public struct SessionPart: Codable, Equatable {
     public var endedAt: Date?
     public var file: String
     public var bytes: Int
+    /// 本段录音写入失败（可选：旧记录没有该字段时视为 false）
+    public var writeFailed: Bool?
 
-    public init(idx: Int, startedAt: Date, endedAt: Date? = nil, file: String, bytes: Int = 0) {
+    public init(
+        idx: Int,
+        startedAt: Date,
+        endedAt: Date? = nil,
+        file: String,
+        bytes: Int = 0,
+        writeFailed: Bool? = nil
+    ) {
         self.idx = idx
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.file = file
         self.bytes = bytes
+        self.writeFailed = writeFailed
     }
 }
 
