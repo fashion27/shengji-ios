@@ -90,7 +90,7 @@ jobs:
             OUT=$(xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$SCENE" -SJDiag "$DIAGFLAG")
             echo "$OUT"
             PID=$(echo "$OUT" | awk '{print $NF}')
-            sleep 8
+            sleep 20
             if [ "${{ inputs.diagnose }}" = "2" ]; then
               echo "=====CPU $s t8: $(ps -o %cpu= -p "$PID")"
               sleep 12; echo "=====CPU $s t20: $(ps -o %cpu= -p "$PID")"
