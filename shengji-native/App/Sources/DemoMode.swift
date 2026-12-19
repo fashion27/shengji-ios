@@ -16,6 +16,8 @@ enum DemoScene: String, CaseIterable {
     case stopped
     /// 收起上课页：首页卡片和附属条在倒计时（连堂）
     case accessory
+    /// 收起上课页：小条里同时有倒计时和点名（C07）
+    case accessoryRollcallCountdown
     /// 相机：推迟用完后在相机里倒计时
     case camera
     /// 答案页：被点名，快答 + 换个开头
@@ -42,6 +44,10 @@ enum DemoScene: String, CaseIterable {
     case answerRetitleLate
     /// 答案页：已滑过快答，修正在上方（C）
     case answerFixAbove
+    /// 下课后课次没存上、录音已存好：回到首页，首页挂着“没能保存 · 重试”
+    case saveFailedHome
+    /// 下课后录音也没存好：上课页留着，录音条报警，不能返回
+    case saveFailedAudio
 
     /// 启动参数里的演示场景；没有就是正常启动
     static var fromLaunch: DemoScene? {
@@ -81,7 +87,6 @@ struct DemoRootView: View {
             .init(id: "demo:4", text: "那请这位同学说一下，缓入缓出在曲线上是什么形状？", fin: true),
         ]
         c.nowTopic = .init(a: 40, b: 45, topic: "关键帧插值与速度曲线", movie: false)
-        ui.darkWhileRecording = true
 
         let demoAnswer = ParsedAnswer(
             question: "缓入缓出在速度曲线上是什么形状？",
@@ -100,6 +105,14 @@ struct DemoRootView: View {
         switch scene {
         case .normal:
             ui.showClass = true
+        case .saveFailedHome, .saveFailedAudio:
+            // 直接摆出下课后保存失败的样子：不调用 endClass，不写本机存储
+            let ended = c.session
+            c.session = nil
+            c.isRunning = false
+            c.audioRunning = false
+            if let ended { c.demoSaveFailure(ended, scene == .saveFailedHome ? .sessionOnly : .audio) }
+            ui.showClass = scene == .saveFailedAudio
         case .rollcall:
             c.nameHits = 1
             c.activeSheet = .init(
@@ -127,6 +140,18 @@ struct DemoRootView: View {
                                  end: end.addingTimeInterval(-65 * 60)),
                 CourseOccurrence(summary: "高等数学", start: end.addingTimeInterval(-45 * 60), end: end),
             ]
+            ui.showClass = false
+        case .accessoryRollcallCountdown:
+            // 推迟期已过且有未确认点名：小条里同时显示点名入口与倒计时（右边是 +10，没有 ×）
+            ui.extendedEnd = now.addingTimeInterval(-(ClassUI.maxHold + 5))
+            c.nameHits = 1
+            c.activeSheet = .init(
+                kind: .answer,
+                status: "参考答案",
+                at: now,
+                isNameCall: true,
+                answer: demoAnswer
+            )
             ui.showClass = false
         case .camera:
             // 推迟期已过：相机开着也直接在相机里倒数

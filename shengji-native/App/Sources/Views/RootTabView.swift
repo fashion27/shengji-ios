@@ -31,11 +31,6 @@ struct RootTabView: View {
     /// 上课页 30 秒没操作就调暗屏幕（省电），一碰就恢复
     @StateObject private var dimmer = ScreenDimmer()
 
-    /// 录音期间整个 App 用深色（设置里可以关）
-    private var scheme: ColorScheme? {
-        controller.isInClass && ui.darkWhileRecording ? .dark : nil
-    }
-
     var body: some View {
         TabView(selection: $selection) {
             Tab("课堂", systemImage: "graduationcap", value: RootTab.classroom) {
@@ -54,16 +49,10 @@ struct RootTabView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: controller.isInClass && !ui.showClass) {
+        .tabViewBottomAccessory(isEnabled: controller.isInClass && !(ui.showClass && selection == .classroom)) {
             ClassAccessory(controller: controller, ui: ui)
         }
-        .modifier(ClassModals(controller: controller, ui: ui, active: !ui.showClass))
-        .fullScreenCover(isPresented: $ui.showClass) {
-            InClassView(controller: controller, ui: ui)
-                .modifier(ClassModals(controller: controller, ui: ui, active: true))
-                .preferredColorScheme(scheme)
-        }
-        .preferredColorScheme(scheme)
+        .modifier(ClassModals(controller: controller, ui: ui, active: true))
         .overlay(alignment: .top) { toast }
         .background { TouchWakeView { dimmer.wake() } }
         // 到下课时间：前台倒数 60 秒后停止并保存；后台只发通知不停录
@@ -71,7 +60,7 @@ struct RootTabView: View {
             while controller.isInClass, !Task.isCancelled {
                 endTick()
                 // 答案页、相机、设置开着时要看屏幕，不调暗
-                dimmer.tick(enabled: ui.showClass && controller.isInClass && ui.appActive && controller.modal == nil)
+                dimmer.tick(enabled: ui.showClass && selection == .classroom && controller.isInClass && ui.appActive && controller.modal == nil)
                 try? await Task.sleep(for: .seconds(1))
             }
             dimmer.restore()
@@ -82,13 +71,25 @@ struct RootTabView: View {
         .onChange(of: controller.expiredCalls) { _, _ in ui.acknowledgeRollcall(controller, upTo: controller.expiredCallHit) }
         .onChange(of: ui.unseenRollcall?.at, initial: true) { _, at in controller.unseenAnswerAt = at }
         .onChange(of: ui.endDeadline) { _, deadline in if deadline != nil { dimmer.wake() } }
-        .onChange(of: ui.showClass) { _, shown in if !shown { dimmer.restore() } }
+        .onChange(of: ui.showClass) { _, shown in
+            if shown {
+                selection = .classroom
+            } else {
+                dimmer.restore()
+            }
+        }
         // 相机开关、按快门、照片存好：立即检查一次，不等下一秒
         .onChange(of: controller.modal) { _, _ in endTick() }
         .onChange(of: ui.photoBusySince) { _, _ in endTick() }
         .onChange(of: controller.isInClass) { _, inClass in
-            // 下课时答案页还开着：上课页先留着，免得答案页跟着被关掉
-            if !inClass { ui.reset(keepClassView: controller.modal == .answer) }
+            // 下课时答案页还开着、或者没存上：上课页先留着，免得答案页或保存失败的提示跟着被关掉
+            if !inClass {
+                let endFailure = controller.endFailure
+                ui.reset(keepClassView: controller.modal == .answer || endFailure != nil)
+                if endFailure == .audio {
+                    ui.showClass = true
+                }
+            }
         }
         // 被点名的答案出来了（含没拿到答案）：正在看就算看过；相机或设置开着时先记下，关掉后再弹出。
         // 看旧课问答后换回的本节答案按出题时间认，看过的不再算新答案
@@ -104,7 +105,7 @@ struct RootTabView: View {
         .onChange(of: controller.modal) { old, new in
             if new != nil { dimmer.wake() }
             // 下课后留着的答案页关掉了：收起上课页
-            if new == nil, !controller.isInClass, ui.showClass { ui.showClass = false }
+            if new == nil, !controller.isInClass, controller.endFailure != .audio, ui.showClass { ui.showClass = false }
             if new == .answer, let sheet = controller.activeSheet, sheet.isNameCall, !sheet.isHistory {
                 markRollcallAnswerSeen(sheet)
             }

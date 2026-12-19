@@ -79,6 +79,8 @@ final class ClassController: ObservableObject {
         var classEnded: Bool = false
         /// 到点下课但本机没存上：不能写“已保存”
         var classSaveFailed: Bool = false
+        /// 课次已存上但录音不完整：不能写“已保存”
+        var classAudioIncomplete: Bool = false
         /// 下课时答案还没生成完：保留已收到的文字，页面上标明只到这里
         var unfinished: Bool = false
         /// 生成中途被撤（照片失效、题目变更）：unfinished 同时为 true，页面写“中断，未完成”，给按原字幕重试
@@ -202,6 +204,26 @@ final class ClassController: ObservableObject {
     @Published var micDenied = false
     @Published var toastMessage = ""
     @Published var movieHintVisible = false
+    /// 下课保存失败的课次（内存暂存，供重试保存）。按课次分开留：上一节没存上、新一节照常开课，
+    /// 新一节存成功或失败都不能冲掉上一节
+    @Published private(set) var unsavedSessions: [ClassSession] = []
+    /// 每节没存上的课次各自的失败类型
+    private var saveFailures: [String: SaveFailure] = [:]
+    /// 记录本轮有录音段写入失败的课次 id，用于录音完整性检查
+    private var audioWriteFailedSessions: Set<String> = []
+    /// 最近一节没存上的课次的失败类型（仅首页横幅用）；全部存上后为 nil
+    @Published private(set) var saveFailure: SaveFailure?
+    /// 这一次下课没存上的课次 id（只表示本次下课失败，与首页挂着的旧课分开）
+    @Published private(set) var endFailureID: String?
+    /// 这一次下课没存上的失败类型
+    var endFailure: SaveFailure? {
+        endFailureID.flatMap { saveFailures[$0] }
+    }
+    /// 这一次下课没存上的课次（内存暂存）
+    var endFailureSession: ClassSession? {
+        guard let id = endFailureID else { return nil }
+        return unsavedSessions.first { $0.id == id }
+    }
 
     @Published var elapsedSeconds = 0
     @Published var framesSent = 0
@@ -221,6 +243,8 @@ final class ClassController: ObservableObject {
     @Published var wsState = "idle"
     @Published var linkState: LiveClient.LinkState = .stopped
     @Published var audioRunning = false
+    /// 系统音频打断进行中（等待系统结束打断并恢复采集）
+    @Published var audioInterrupted = false
 
     // MARK: - 单一弹窗路由与问答状态
 
@@ -879,6 +903,10 @@ final class ClassController: ObservableObject {
             await resumeClass()
             return
         }
+        endFailureID = nil
+        if !unsavedSessions.isEmpty {
+            retrySave()
+        }
 
         errorText = ""
         micDenied = false
@@ -987,6 +1015,7 @@ final class ClassController: ObservableObject {
         isRunning = false
         isPaused = false
         audioRunning = false
+        audioInterrupted = false
         linkState = .stopped
         wsState = "idle"
         notesSync.clearActive()
@@ -1049,6 +1078,7 @@ final class ClassController: ObservableObject {
 
         stopAudioCapture()
         audioRunning = false
+        audioInterrupted = false
         let now = Date()
         closeCurrentAudioPart(at: now)
 
@@ -1109,6 +1139,7 @@ final class ClassController: ObservableObject {
             client = nil
             stopAudioCapture()
             audioRunning = false
+            audioInterrupted = false
             _ = archive.closePart()
             // 回滚本次新建的空段，保持原暂停记录不变
             if var cur = session, cur.parts.count > prevPartCount {
@@ -1198,11 +1229,13 @@ final class ClassController: ObservableObject {
         client = nil
         stopAudioCapture()
         audioRunning = false
+        audioInterrupted = false
 
         let now = Date()
         closeCurrentAudioPart(at: now)
 
         var savedSession: ClassSession?
+        var savedAudioIntact = true
         if var s = session {
             if let lastIdx = s.pauses.indices.last, s.pauses[lastIdx].until == nil {
                 s.pauses[lastIdx].until = now
@@ -1214,11 +1247,24 @@ final class ClassController: ObservableObject {
                                                       done: !finalOutline.canFetch, gapped: finalOutline.gapped,
                                                       fixes: finalOutline.fixes)
             }
-            if store.save(s) { savedSession = s }
+            if store.save(s) {
+                savedSession = s
+                savedAudioIntact = audioIntact(for: s)
+                audioWriteFailedSessions.remove(s.id)
+                endFailureID = nil
+                forgetUnsaved(s.id)
+            } else {
+                unsavedSessions.removeAll { $0.id == s.id }
+                unsavedSessions.append(s)
+                saveFailures[s.id] = classifySaveFailure(for: s)
+                saveFailure = saveFailures[s.id]
+                endFailureID = s.id
+            }
         }
-        // 存上了才写“已保存”
+        // 存上且录音完整才写“已保存”
         if keptLive {
-            keptSheet?.classEnded = savedSession != nil
+            keptSheet?.classEnded = savedSession != nil && savedAudioIntact
+            keptSheet?.classAudioIncomplete = savedSession != nil && !savedAudioIntact
             keptSheet?.classSaveFailed = savedSession == nil
         }
 
@@ -1271,6 +1317,10 @@ final class ClassController: ObservableObject {
             showToast("未能保存下课状态。请检查本机空间，暂未上传")
             return
         }
+        if !savedAudioIntact {
+            showToast("课次已保存，但录音不完整，缺的部分无法补回")
+            return
+        }
         let mode = study.selection(for: settings.url)
         if mode == .local {
             showToast("已存本机。打开“记录”中的本节课可导出资料包")
@@ -1280,6 +1330,74 @@ final class ClassController: ObservableObject {
             shareWithStudy(savedSession, mode: mode)
             showToast("已存本机，上传完成前请保持前台")
         }
+    }
+
+    /// 检查一节课的录音分段是否全部存在、非空、与记录字节数一致，且未发生过写入失败。
+    private func audioIntact(for s: ClassSession) -> Bool {
+        guard !audioWriteFailedSessions.contains(s.id) else { return false }
+        let fm = FileManager.default
+        // 空段（停顿、切段时没录到声音）记 0 字节且文件已删，属正常，不算缺
+        for part in s.parts where part.bytes > 0 {
+            let url = store.audioURL(sessionId: s.id, fileName: part.file)
+            guard fm.fileExists(atPath: url.path),
+                  let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int,
+                  size > 0 else {
+                return false
+            }
+            if part.bytes > 0 && size != part.bytes {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 判断下课保存失败时，音频分段是否全部封存成功且完整（保守：无法确认即视为 .audio）
+    private func classifySaveFailure(for s: ClassSession) -> SaveFailure {
+        guard s.parts.contains(where: { $0.bytes > 0 }) else { return .audio }
+        return audioIntact(for: s) ? .sessionOnly : .audio
+    }
+
+    /// 这节已存上：从未存列表里去掉，失败类型跟着换成剩下最近一节的
+    private func forgetUnsaved(_ id: String) {
+        unsavedSessions.removeAll { $0.id == id }
+        saveFailures[id] = nil
+        if endFailureID == id { endFailureID = nil }
+        saveFailure = unsavedSessions.last.flatMap { saveFailures[$0.id] }
+    }
+
+    /// 重试保存内存中暂存的未保存课次，逐节再存一次（不新建课次、不覆盖已有音频）
+    func retrySave() {
+        guard !unsavedSessions.isEmpty else { return }
+        var savedAny = false
+        var savedIncomplete = false
+        for s in unsavedSessions where store.save(s) {
+            if !audioIntact(for: s) {
+                savedIncomplete = true
+            }
+            audioWriteFailedSessions.remove(s.id)
+            forgetUnsaved(s.id)
+            savedAny = true
+        }
+        if savedAny {
+            reloadHistory()
+            refreshCourseSuggestions(forceFill: false)
+        }
+        if unsavedSessions.isEmpty {
+            showToast(savedIncomplete ? "课次已保存，但录音不完整，缺的部分无法补回" : "已保存")
+        } else if unsavedSessions.count == 1 {
+            showToast("还是没能保存，请检查本机空间")
+        } else {
+            showToast("还有 \(unsavedSessions.count) 节没能保存，请检查本机空间")
+        }
+    }
+
+    /// 演示模式截图用：塞一节没存上的课次
+    func demoSaveFailure(_ s: ClassSession, _ failure: SaveFailure) {
+        unsavedSessions = [s]
+        saveFailures = [s.id: failure]
+        saveFailure = failure
+        endFailureID = s.id
     }
 
     func toggleMovieMode(_ on: Bool) {
@@ -1318,8 +1436,12 @@ final class ClassController: ObservableObject {
     }
 
     private func closeCurrentAudioPart(at now: Date) {
-        let bytes = archive.closePart()
-        guard var s = session, let idx = s.parts.indices.last else { return }
+        let (bytes, writeFailed) = archive.closePartWithStatus()
+        guard var s = session else { return }
+        if writeFailed {
+            audioWriteFailedSessions.insert(s.id)
+        }
+        guard let idx = s.parts.indices.last else { return }
         if s.parts[idx].endedAt == nil {
             s.parts[idx].endedAt = now
         }
@@ -1347,6 +1469,9 @@ final class ClassController: ObservableObject {
             try openNewAudioPart(at: now)
             appendLog(event: "切段(\(reason))")
         } catch {
+            if let sid = session?.id {
+                audioWriteFailedSessions.insert(sid)
+            }
             appendLog(event: "切段失败:\(error.localizedDescription)")
         }
     }
@@ -1421,6 +1546,12 @@ final class ClassController: ObservableObject {
                 self.audioRunning = running
             }
         }
+        audio.onInterruptionChange = { [weak self] interrupted in
+            Task { @MainActor in
+                guard let self, self.captureEpoch == epoch, self.isRunning else { return }
+                self.audioInterrupted = interrupted
+            }
+        }
         audio.onSegmentBoundary = { [weak self] reason in
             Task { @MainActor in
                 guard let self, self.captureEpoch == epoch else { return }
@@ -1468,6 +1599,7 @@ final class ClassController: ObservableObject {
         }
 
         self.audioRunning = true
+        self.audioInterrupted = false
         self.client = liveClient
         liveClient.open()
     }
@@ -2646,6 +2778,12 @@ final class ClassController: ObservableObject {
         guard !isPaused else {
             showToast("已暂停，点继续后再提问")
             return
+        }
+        if more > 0 && frozen == nil {
+            guard canStartAsk, linkState == .live, !hasConfigError, !audioInterrupted else {
+                showToast("字幕未连接或录音中断，暂时不能多听上下文")
+                return
+            }
         }
         cancelGate()
 
@@ -4305,6 +4443,7 @@ final class ClassController: ObservableObject {
         secondsSinceOutline = 0
         linkState = .stopped
         audioRunning = false
+        audioInterrupted = false
     }
 
     private func startTimers() {
@@ -4325,7 +4464,7 @@ final class ClassController: ObservableObject {
                 self.refreshRoundPreview()
             }
             if self.preJob != nil { _ = self.isPreUsable() }
-            if let s = self.session {
+            if let s = self.session, !self.audioInterrupted {
                 self.elapsedSeconds = sessionElapsedSeconds(s, now: Date())
             }
             self.syncCountersFromAudio()

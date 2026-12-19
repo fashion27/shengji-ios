@@ -29,6 +29,8 @@ final class AudioCapture {
     var onSegmentBoundary: ((String) -> Void)?
     /// 音频引擎运行状态变化回调（供界面判断「本地录音正常」是否展示）。
     var onRunningChange: ((Bool) -> Void)?
+    /// 系统音频打断状态变化回调（开始打断传 true，恢复采集或停止传 false）。
+    var onInterruptionChange: ((Bool) -> Void)?
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
@@ -67,11 +69,13 @@ final class AudioCapture {
             self.installObserversLocked()
             do {
                 try self.configureAndStartLocked(recreateEngine: false)
+                self.onInterruptionChange?(false)
                 self.onRunningChange?(true)
             } catch {
                 self.isActive = false
                 self.removeObserversLocked()
                 self.sampleHandler = nil
+                self.onInterruptionChange?(false)
                 self.onRunningChange?(false)
                 throw error
             }
@@ -94,6 +98,7 @@ final class AudioCapture {
             teardownEngineLocked()
             sampleHandler = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            onInterruptionChange?(false)
             onRunningChange?(false)
         }
     }
@@ -274,6 +279,7 @@ final class AudioCapture {
 
         switch type {
         case .began:
+            onInterruptionChange?(true)
             onRunningChange?(false)
             onEvent?("打断")
             onSegmentBoundary?("打断暂停")
@@ -312,6 +318,7 @@ final class AudioCapture {
             guard let self, self.isActive else { return }
             do {
                 try self.configureAndStartLocked(recreateEngine: recreateEngine)
+                self.onInterruptionChange?(false)
                 self.onRunningChange?(true)
                 self.onSegmentBoundary?(reason)
                 self.onEvent?("恢复(\(reason))")

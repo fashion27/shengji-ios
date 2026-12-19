@@ -116,6 +116,11 @@ struct AnswerSheet: View {
                         .font(.footnote)
                         .foregroundStyle(AnswerPalette.amberText)
                         .padding(.top, 18)
+                } else if sheet.classAudioIncomplete {
+                    Label("课次已保存，但录音不完整，缺的部分无法补回", systemImage: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(AnswerPalette.amberText)
+                        .padding(.top, 18)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -159,8 +164,8 @@ struct AnswerSheet: View {
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if !sheet.isHistory {
-                    countdownStrip
+                if controller.isInClass && ui.endDeadline != nil {
+                    countdownStrip(isHistory: sheet.isHistory)
                 }
                 actions(sheet)
             }
@@ -353,7 +358,7 @@ struct AnswerSheet: View {
         let source: String
         if controller.sheetMovedOn && !sheet.isHistory {
             source = "上一题"
-        } else if sheet.isHistory && !sheet.classEnded && !sheet.classSaveFailed {
+        } else if sheet.isHistory && !sheet.classEnded && !sheet.classSaveFailed && !sheet.classAudioIncomplete {
             source = "回看"
         } else if sheet.kind == .followup {
             source = "追问"
@@ -365,7 +370,9 @@ struct AnswerSheet: View {
             source = "手动"
         }
         return TimelineView(.periodic(from: .now, by: 5)) { ctx in
-            Text("\(source) · \(AnswerText.ago(sheet.at, now: ctx.date))")
+            let isOld = sheet.isHistory || (controller.sheetMovedOn && !sheet.isHistory)
+            let timeText = isOld ? "提问于 \(hourMinute.string(from: sheet.at))" : AnswerText.ago(sheet.at, now: ctx.date)
+            Text("\(source) · \(timeText)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -391,14 +398,19 @@ struct AnswerSheet: View {
         }
     }
 
-    /// 被点名时到了下课：倒计时细条放在底部按钮正上方，不从顶部插入推动答案
-    private var countdownStrip: some View {
+    /// 被点名或回看旧答案时到了下课：倒计时细条放在底部按钮正上方，不从顶部插入推动答案
+    private func countdownStrip(isHistory: Bool) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
             if let remain = countdownRemain(ctx.date) {
+                let text = isHistory
+                    ? "《\(controller.displayTitle)》\(remain) 秒后停止录音"
+                    : "\(remain) 秒后停止并保存"
                 HStack(spacing: 10) {
-                    Label("\(remain) 秒后停止并保存", systemImage: "timer")
+                    Label(text, systemImage: "timer")
                         .font(.subheadline.weight(.semibold))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Spacer(minLength: 8)
                     Button("延长 10 分钟") {
                         let newEnd = ui.extendClass(controller)
@@ -407,6 +419,7 @@ struct AnswerSheet: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
                     .controlSize(.small)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -484,6 +497,8 @@ struct AnswerSheet: View {
     @ViewBuilder
     private func actions(_ sheet: ClassController.ActiveSheet) -> some View {
         if !sheet.isHistory, sheet.kind != .recap, !sheet.isError {
+            let barInput = ClassBarInput(controller: controller, ui: ui, now: Date(), place: .classPage)
+            let canFollow = followupAllowed(phase: barInput.phase, caption: barInput.caption)
             // 生成期间两个按钮都禁用，位置不变，免得答案出来时底栏跳动
             HStack(spacing: 10) {
                 // 老师已换题、改题时不给「重新回答」，免得照旧题又答一遍；切换、重答用顶部提示
@@ -496,7 +511,7 @@ struct AnswerSheet: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .accessibilityHint("按老师最新的话再答一遍")
-                    .disabled(sheet.isStreaming)
+                    .disabled(sheet.isStreaming || !canFollow)
                 }
                 Button {
                     controller.followup()
@@ -505,7 +520,7 @@ struct AnswerSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
-                .disabled(sheet.isStreaming || !controller.canFollowup || controller.isOffline)
+                .disabled(sheet.isStreaming || !controller.canFollowup || controller.isOffline || !canFollow)
             }
             .buttonBorderShape(.capsule)
             .controlSize(.large)
@@ -643,7 +658,9 @@ private struct AnswerBody: View {
             DeepSection(controller: controller, sheet: sheet)
 
             // 多听 1 分钟上下文（收在正文末尾，不挤占底部按钮）
-            if !sheet.isStreaming && !sheet.isHistory && !sheet.isError && controller.canListenMore && !stale {
+            let barInput = ClassBarInput(controller: controller, ui: ui, now: Date(), place: .classPage)
+            let canFollow = followupAllowed(phase: barInput.phase, caption: barInput.caption)
+            if !sheet.isStreaming && !sheet.isHistory && !sheet.isError && controller.canListenMore && canFollow && !stale {
                 Button {
                     controller.ask(more: sheet.moreCount + 1, why: "", fresh: true)
                 } label: {

@@ -55,8 +55,14 @@ final class AudioArchive {
     /// 同步排空缓冲、关闭文件写 moov，返回最终落盘字节数（空段返回 0 并删空文件）。
     @discardableResult
     func closePart() -> Int {
+        closePartWithStatus().bytes
+    }
+
+    /// 同步排空缓冲并关段，同时返回本段是否发生过写入失败。
+    func closePartWithStatus() -> (bytes: Int, writeFailed: Bool) {
         queue.sync {
-            closePartLocked()
+            let bytes = closePartLocked()
+            return (bytes, lastWriteError != nil)
         }
     }
 

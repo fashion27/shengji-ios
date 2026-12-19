@@ -5,17 +5,12 @@ import SwiftUI
 
 @MainActor
 final class ClassUI: ObservableObject {
-    // MARK: 偏好（即时生效）
-
-    /// 录音期间整个 App 用深色
-    @Published var darkWhileRecording: Bool {
-        didSet { defaults.set(darkWhileRecording, forKey: Keys.dark) }
-    }
-
     // MARK: 上课页
 
-    /// 全屏上课页是否展开；收起后只剩标签栏上方的附属条
+    /// 上课页是否在课堂标签的导航栈里；收起后只剩标签栏上方的附属条
     @Published var showClass = false
+    /// 由新录音条按住下课触发的确认弹窗
+    @Published var confirmEndFromBar = false
     /// 还没看的本节点名答案（含没拿到答案）。附属条和底栏据此显示「看答案」；
     /// 存下整份，被「刚讲了啥」等新答案顶掉后仍能打开
     @Published var unseenRollcall: ClassController.ActiveSheet?
@@ -35,22 +30,15 @@ final class ClassUI: ObservableObject {
     private(set) var holdExpired = false
     private var notifiedEnd: Date?
 
-    private let defaults = UserDefaults.standard
-
-    private enum Keys {
-        static let dark = "ui.darkWhileRecording"
-    }
-
     static let endNotificationID = "class-end"
 
-    init() {
-        darkWhileRecording = defaults.object(forKey: Keys.dark) as? Bool ?? true
-    }
+    init() {}
 
     // MARK: 点名提醒
 
     func hasPendingRollcall(_ controller: ClassController) -> Bool {
-        controller.nameHits > acknowledgedNameHits
+        guard controller.isInClass else { return false }
+        return controller.nameHits > acknowledgedNameHits
     }
 
     /// upTo：只确认到第几次点名（作废的那次），后来的点名提醒照常显示（五审 M09）
@@ -189,12 +177,14 @@ final class ClassUI: ObservableObject {
             photoTimedOut = true
         }
         controller.endClass()
-        let keepAnswer = controller.modal == .answer
+        // 没存上时上课页也留着，让保存失败的提示看得到
+        let keepAnswer = controller.modal == .answer || controller.endFailure != nil
         if photoTimedOut {
             controller.showToast("照片没能及时保存，录音已停止")
         } else if cameraOpen {
             let saved = controller.toastMessage
-            controller.showToast(saved.isEmpty ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止。\(saved)")
+            let fallback = controller.endFailure == nil ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止，课次没能保存"
+            controller.showToast(saved.isEmpty ? fallback : "已到下课时间，录音已停止。\(saved)")
         }
         reset(keepClassView: keepAnswer)
     }

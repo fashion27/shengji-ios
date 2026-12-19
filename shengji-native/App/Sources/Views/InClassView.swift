@@ -11,12 +11,20 @@ struct InClassView: View {
     @ObservedObject var controller: ClassController
     @ObservedObject var ui: ClassUI
 
-    @State private var confirmEnd = false
     @State private var isAtBottom = true
+    @State private var headerCompact = false
     /// 手指正在拖或惯性滚动。字幕变长把内容顶出底部时不算离开底部，只有自己往上翻才算
     @State private var userScrolling = false
     @State private var quiet = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var bookRGB: RGB {
+        BookColors.color(for: controller.displayTitle)
+    }
+
+    private var palette: BookPalette {
+        BookPalette(book: bookRGB)
+    }
 
     var body: some View {
         Group {
@@ -26,6 +34,9 @@ struct InClassView: View {
                 classroomScreen
             }
         }
+        .toolbar(.hidden, for: .tabBar)
+        // 下课后录音没存好：不让返回，免得报警一闪就被带走（课次没存上、录音已存好时可以回首页）
+        .navigationBarBackButtonHidden(!controller.isInClass && controller.endFailure == .audio)
         .onChange(of: controller.isPaused) { _, paused in
             if paused { quiet = false }
         }
@@ -34,15 +45,6 @@ struct InClassView: View {
         }
         .onChange(of: controller.nameHits) { old, new in
             if new > old { StudyVoice.say("可能点到你了") }
-        }
-        .confirmationDialog("下课并保存？", isPresented: $confirmEnd, titleVisibility: .visible) {
-            Button("下课并保存") {
-                controller.endClass()
-                ui.reset()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(endClassMessage)
         }
     }
 
@@ -58,14 +60,22 @@ struct InClassView: View {
     // MARK: 正常上课页
 
     private var classroomScreen: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                ClassHeader(
+                    controller: controller,
+                    subtitle: ui.classEndLabel(for: controller) ?? controller.recordingSubtitle,
+                    book: bookRGB,
+                    palette: palette,
+                    compact: headerCompact
+                )
+
                 ScrollView {
                     CaptionFlow(captions: controller.captions, isPaused: controller.isPaused,
                                 namesRaw: controller.settings.namesRaw)
                         .equatable()
                         .padding(.horizontal, 20)
-                        .padding(.top, 8)
+                        .padding(.top, 12)
                     Color.clear.frame(height: 1).id(Self.bottomID)
                 }
                 .defaultScrollAnchor(.bottom)
@@ -80,6 +90,17 @@ struct InClassView: View {
                         isAtBottom = true
                     } else if userScrolling {
                         isAtBottom = false
+                    }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { geo in
+                    max(0, geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y)
+                } action: { _, distFromBottom in
+                    guard userScrolling else { return }
+                    let shouldCompact = distFromBottom > 112
+                    if shouldCompact != headerCompact {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            headerCompact = shouldCompact
+                        }
                     }
                 }
                 .onChange(of: controller.captions.last?.text) { _, _ in
@@ -108,13 +129,26 @@ struct InClassView: View {
                             .font(.subheadline.weight(.semibold))
                             .buttonStyle(.glass)
                         }
-                        ClassControlBar(controller: controller, ui: ui)
+                        ClassBarView(
+                            controller: controller,
+                            ui: ui,
+                            place: .classPage,
+                            accent: Color(rgb: palette.block),
+                            onCenterTap: {
+                                isAtBottom = true
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                                }
+                            }
+                        )
                     }
                 }
             }
-            .toolbar { header }
-            .navigationBarTitleDisplayMode(.inline)
+            .background(Color(rgb: palette.note).ignoresSafeArea())
         }
+        .toolbar { header }
+        .navigationBarTitleDisplayMode(.inline)
+        .tint(.white)
     }
 
     // MARK: 暗屏待机（OLED 纯黑省电，确认点名时顶部直接亮出本轮预览卡）
@@ -135,9 +169,6 @@ struct InClassView: View {
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.32))
                     }
-                    Text("轻点任意处点亮屏幕")
-                        .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.22))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(.rect)
@@ -174,40 +205,14 @@ struct InClassView: View {
 
     @ToolbarContentBuilder
     private var header: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Button("收起", systemImage: "chevron.down") {
-                ui.showClass = false
-            }
-        }
-        ToolbarItem(placement: .principal) {
-            VStack(spacing: 1) {
-                Text(controller.displayTitle)
-                    .font(.headline)
-                    .lineLimit(1)
-                RecordingStatusLine(controller: controller)
-                    .font(.caption)
-            }
-            .accessibilityElement(children: .combine)
-        }
         ToolbarItem(placement: .topBarTrailing) {
             moreMenu
         }
     }
 
-    /// 2a：暂停录音 / 放片模式 / 暗屏待机 / 下课并保存。下课不标红：它是每节课都要点的正常操作。
+    /// v4 ⑬：放片模式 / 暗屏待机 / 设置
     private var moreMenu: some View {
         Menu("更多", systemImage: "ellipsis") {
-            if controller.isPaused {
-                Button("继续录音", systemImage: "record.circle") {
-                    Task { await controller.resumeClass() }
-                }
-                .disabled(controller.statusText == "恢复中")
-            } else {
-                Button("暂停录音", systemImage: "pause") { controller.pauseClass() }
-            }
-
-            Divider()
-
             Button(
                 controller.isMovieMode ? "结束放片" : "放片中",
                 systemImage: controller.isMovieMode ? "film.fill" : "film"
@@ -221,9 +226,9 @@ struct InClassView: View {
             }
             .disabled(controller.isPaused)
 
-            Divider()
-
-            Button("下课并保存", systemImage: "stop.circle") { confirmEnd = true }
+            Button("设置", systemImage: "gearshape") {
+                controller.modal = .settings
+            }
         }
     }
 
@@ -232,21 +237,10 @@ struct InClassView: View {
     private var statusLayers: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             VStack(spacing: 10) {
-                if ui.hasPendingRollcall(controller) {
-                    RollcallBar(controller: controller, ui: ui)
-                }
-                // 倒计时放第一：60 秒内就要停，延长入口必须最先看到
-                let countdown = countdownBanner(now: context.date)
-                if let countdown {
-                    countdown
-                }
+                // 下课倒计时和点名提醒都在录音条里显示，这里不再重复；暗屏待机没有录音条，仍在顶部显示
                 let topBanner = banner(now: context.date)
                 if let topBanner {
                     topBanner
-                }
-                if topBanner == nil, countdown == nil, !ui.hasPendingRollcall(controller), controller.roundPreview == nil,
-                   !controller.isPaused, let topic = controller.nowTopic, !topic.topic.isEmpty {
-                    TopicLine(topic: topic)
                 }
                 if controller.movieHintVisible && !controller.isMovieMode && !controller.isPaused {
                     Button {
@@ -309,11 +303,12 @@ struct InClassView: View {
                 }
             }
             if controller.hasConfigError {
+                let stopped = controller.isPaused || !controller.isRunning
                 return StatusBanner(
                     icon: "wifi.exclamationmark",
                     iconColor: .orange,
                     title: "字幕连接失败",
-                    detail: "录音仍在继续",
+                    detail: stopped ? "录音已停止" : "录音仍在继续",
                     action: "检查设置",
                     prominent: false
                 ) {
@@ -496,6 +491,8 @@ struct StatusBanner: View {
                     if prominent {
                         Button(action: perform) { label }
                             .buttonStyle(.borderedProminent)
+                            // 上课页整页 tint 是白色，醒目按钮会变成白底白字
+                            .tint(Color.accentColor)
                     } else {
                         Button(action: perform) { label }
                             .buttonStyle(.bordered)
@@ -532,7 +529,7 @@ struct CaptionFlow: View, Equatable {
             if shown.isEmpty {
                 Text(isPaused ? "录音已暂停" : "等老师开口…")
                     .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.6))
                     .padding(.top, 24)
             }
             let latest = shown.last(where: { $0.fin })?.id
@@ -540,7 +537,7 @@ struct CaptionFlow: View, Equatable {
                 Text(highlighted(line.text))
                     .font(.title3)
                     .lineSpacing(5)
-                    .foregroundStyle(isCurrent(line, latest: latest) ? .primary : .secondary)
+                    .foregroundStyle(isCurrent(line, latest: latest) ? Color.white : Color.white.opacity(0.62))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

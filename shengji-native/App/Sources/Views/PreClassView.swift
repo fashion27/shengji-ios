@@ -33,6 +33,28 @@ struct PreClassView: View {
 
     var body: some View {
         List {
+            if let bannerText = homeSaveBanner(controller.saveFailure, count: controller.unsavedSessions.count) {
+                Section {
+                    HStack(spacing: 12) {
+                        Text(bannerText)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 8)
+                        Button {
+                            controller.retrySave()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color.red, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("重试保存")
+                    }
+                }
+            }
+
             Section {
                 if controller.isInClass {
                     inClassCard
@@ -78,6 +100,9 @@ struct PreClassView: View {
                     controller.modal = .settings
                 }
             }
+        }
+        .navigationDestination(isPresented: $ui.showClass) {
+            InClassView(controller: controller, ui: ui)
         }
         .alert("其他课程", isPresented: $showCustomCourse) {
             TextField("课程名", text: $draftCourse)
