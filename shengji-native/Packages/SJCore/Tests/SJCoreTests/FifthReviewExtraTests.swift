@@ -68,6 +68,21 @@ final class FifthReviewExtraTests: XCTestCase {
         let n = OutlineFix(key: "n", atMs: 0, old: "取值0.2", new: "取值0.25")
         XCTAssertFalse(outlineStillHasOld("5-14｜参数｜取值0.2；5个", fix: OutlineFix(key: "x", atMs: 0, old: "取值0.25", new: "")))
         XCTAssertTrue(outlineStillHasOld("5-14｜参数｜取值0.2；5个", fix: n))
+        // 八审 02：原话在两个数字之间本来就有分隔符，提纲里改成分号仍算找到旧说法
+        let rpm = OutlineFix(key: "rpm", atMs: 0, old: "转速设为600，2分钟后停机", new: "转速设为800，2分钟后停机")
+        XCTAssertTrue(outlineStillHasOld("10-15｜设备参数｜转速设为600；2分钟后停机", fix: rpm))
+        // 第 2 轮 R2-02：原话两个数字之间是句号或空白，也算分隔；小数点不算
+        let stop = OutlineFix(key: "stop", atMs: 0, old: "转速设为600。2分钟后停机。", new: "转速设为800。2分钟后停机。")
+        XCTAssertTrue(outlineStillHasOld("10-15｜设备参数｜转速设为600；2分钟后停机", fix: stop))
+        XCTAssertTrue(outlineStillHasOld("10-15｜设备参数｜转速设为600。2分钟后停机", fix: stop))
+        XCTAssertFalse(outlineStillHasOld("10-15｜设备参数｜转速设为800；2分钟后停机", fix: stop))
+        XCTAssertFalse(outlineStillHasOld("10-15｜设备参数｜转速设为6002分钟后停机", fix: stop))
+        let gap = OutlineFix(key: "gap", atMs: 0, old: "编号12 3号机停用", new: "编号12 4号机停用")
+        XCTAssertTrue(outlineStillHasOld("10-15｜设备｜编号12；3号机停用", fix: gap))
+        XCTAssertFalse(outlineStillHasOld("10-15｜设备｜编号123号机停用", fix: gap))
+        let dec = OutlineFix(key: "dec", atMs: 0, old: "系数取0.25不变", new: "系数取0.3不变")
+        XCTAssertFalse(outlineStillHasOld("5-14｜参数｜系数取0.2；5不变", fix: dec))
+        XCTAssertTrue(outlineStillHasOld("5-14｜参数｜系数取0.25不变", fix: dec))
         let old = try JSONDecoder().decode(OutlineFix.self, from: Data(#"{"key":"k","atMs":1,"old":"A","new":"B"}"#.utf8))
         XCTAssertNil(old.sent)
     }
