@@ -176,12 +176,14 @@ final class ClassUI: ObservableObject {
             photoTimedOut = true
         }
         controller.endClass()
-        let keepAnswer = controller.modal == .answer
+        // 没存上时上课页也留着，让保存失败的提示看得到
+        let keepAnswer = controller.modal == .answer || controller.saveFailure != nil
         if photoTimedOut {
             controller.showToast("照片没能及时保存，录音已停止")
         } else if cameraOpen {
             let saved = controller.toastMessage
-            controller.showToast(saved.isEmpty ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止。\(saved)")
+            let fallback = controller.saveFailure == nil ? "已到下课时间，录音已停止并保存" : "已到下课时间，录音已停止，课次没能保存"
+            controller.showToast(saved.isEmpty ? fallback : "已到下课时间，录音已停止。\(saved)")
         }
         reset(keepClassView: keepAnswer)
     }

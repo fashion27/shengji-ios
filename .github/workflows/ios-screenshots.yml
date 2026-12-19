@@ -4,6 +4,15 @@ name: iOS Screenshots (demo data)
 # Read-only: nothing is committed back to the repository.
 on:
   workflow_dispatch:
+    inputs:
+      scenes:
+        description: "只跑这些场景（空格分隔，留空跑全部）"
+        required: false
+        default: ""
+      diagnose:
+        description: "截图前记 CPU 并抓 3 秒调用栈"
+        required: false
+        default: "0"
 permissions:
   contents: read
 concurrency:
@@ -59,7 +68,9 @@ jobs:
         run: |
           mkdir -p shots
           APP=build/Build/Products/Debug-iphonesimulator/ShengjiVerify.app
-          for s in normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove saveFailedHome saveFailedAudio; do
+          ALL="normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove saveFailedHome saveFailedAudio"
+          SCENES="${{ inputs.scenes }}"
+          for s in ${SCENES:-$ALL}; do
             # 每个场景重装一次：清掉上一个场景留下的本机数据，截图才稳定
             xcrun simctl terminate "$UDID" app.shengji.verify || true
             xcrun simctl uninstall "$UDID" app.shengji.verify || true
@@ -67,8 +78,19 @@ jobs:
             for p in camera microphone notifications photos-add; do
               xcrun simctl privacy "$UDID" grant "$p" app.shengji.verify || true
             done
-            xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$s"
+            OUT=$(xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$s")
+            echo "$OUT"
+            PID=$(echo "$OUT" | awk '{print $NF}')
             sleep 8
+            if [ "${{ inputs.diagnose }}" = "1" ]; then
+              echo "=====DIAG $s cpu: $(ps -o %cpu= -p "$PID")"
+              sample "$PID" 3 -file "diag-$s.txt" >/dev/null 2>&1 || true
+              echo "=====DIAG $s top of stack"
+              sed -n '/Sort by top of stack/,$p' "diag-$s.txt" | head -40
+              echo "=====DIAG $s app frames"
+              grep -E "ShengjiVerify|SJCore" "diag-$s.txt" | sed -E 's/^[ +!:|]+//' | sort | uniq -c | sort -rn | head -40
+              echo "=====DIAG $s cpu after: $(ps -o %cpu= -p "$PID")"
+            fi
             xcrun simctl io "$UDID" screenshot "shots/$s.png"
           done
           ls -l shots

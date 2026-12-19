@@ -40,6 +40,11 @@ struct ClassBarView: View {
         Color(red: 1.0, green: 0.78, blue: 0.35)
     }
 
+    /// 标签栏上方的小条高度有限，系统自己画玻璃底：按钮缩小、不画自己的胶囊底、不放倒计时行
+    private var inAccessory: Bool { place != .classPage }
+    private var mainSize: CGFloat { inAccessory ? 34 : 46 }
+    private var sideSize: CGFloat { inAccessory ? 30 : 40 }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let input = ClassBarInput(controller: controller, ui: ui, now: context.date, place: place)
@@ -53,7 +58,8 @@ struct ClassBarView: View {
         .confirmationDialog("下课并保存？", isPresented: $ui.confirmEndFromBar, titleVisibility: .visible) {
             Button("下课并保存", role: .destructive) {
                 controller.endClass()
-                ui.reset()
+                // 答案页开着、或者没存上：上课页留着（和到点自动下课同一规则）
+                ui.reset(keepClassView: controller.modal == .answer || controller.saveFailure != nil)
             }
             Button("继续上课", role: .cancel) {}
         } message: {
@@ -84,7 +90,7 @@ struct ClassBarView: View {
                     .background(Color.red.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            if let remain = model.floatingCountdown {
+            if let remain = model.floatingCountdown, !inAccessory {
                 countdownRow(remain: remain)
             }
 
@@ -93,10 +99,10 @@ struct ClassBarView: View {
                 centerArea(model: model, elapsed: elapsed, isRollcall: isRollcall)
                 trailingButtons(model: model, isRollcall: isRollcall)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.horizontal, inAccessory ? 4 : 8)
+            .padding(.vertical, inAccessory ? 0 : 7)
             .background(
-                barBackground(isInterrupted: isInterrupted, isRollcall: isRollcall),
+                inAccessory && !isInterrupted && !isRollcall ? Color.clear : barBackground(isInterrupted: isInterrupted, isRollcall: isRollcall),
                 in: Capsule()
             )
             .overlay(
@@ -107,6 +113,7 @@ struct ClassBarView: View {
                             : (isRollcall ? Color.orange.opacity(0.45) : Color.white.opacity(0.12)),
                         lineWidth: isInterrupted ? 1.2 : 0.8
                     )
+                    .opacity(inAccessory && !isInterrupted && !isRollcall ? 0 : 1)
             )
         }
         .padding(.horizontal, place == .classPage ? 16 : 6)
@@ -153,7 +160,7 @@ struct ClassBarView: View {
                         .opacity(0.85)
                 }
                 .foregroundStyle(.white)
-                .frame(width: 46, height: 46)
+                .frame(width: mainSize, height: mainSize)
                 .background(resolvedAccent, in: Circle())
             }
             .buttonStyle(.plain)
@@ -205,7 +212,7 @@ struct ClassBarView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(iconColor)
         }
-        .frame(width: 46, height: 46)
+        .frame(width: mainSize, height: mainSize)
         .overlay(alignment: .top) {
             if showFilledBubble {
                 Text("松手确认下课")
@@ -443,7 +450,7 @@ struct ClassBarView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: sideSize, height: sideSize)
                         .background(Color.white.opacity(0.14), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -461,7 +468,7 @@ struct ClassBarView: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 46, height: 46)
+                        .frame(width: mainSize, height: mainSize)
                         .background(resolvedAccent, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -475,7 +482,7 @@ struct ClassBarView: View {
                     Image(systemName: "camera")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: sideSize, height: sideSize)
                         .background(Color.white.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -491,7 +498,7 @@ struct ClassBarView: View {
                     Image(systemName: "list.bullet.rectangle")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: sideSize, height: sideSize)
                         .background(Color.white.opacity(0.12), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -528,7 +535,7 @@ struct ClassBarView: View {
             Image(systemName: "bubble.left.and.text.bubble.right")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 46, height: 46)
+                .frame(width: mainSize, height: mainSize)
                 .background(resolvedAccent, in: Circle())
                 .opacity(isDisabled ? 0.4 : 1)
                 .overlay(alignment: .topTrailing) {

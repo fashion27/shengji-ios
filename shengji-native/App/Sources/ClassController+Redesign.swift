@@ -11,7 +11,8 @@ extension ClassController {
 
     /// 正在上的课的显示名（去掉班级括号）
     var displayTitle: String {
-        let raw = session?.title ?? settings.subject
+        // 下课没存上、上课页还留着：显示那节课的名字
+        let raw = session?.title ?? (saveFailure != nil ? unsavedSessions.last?.title : nil) ?? settings.subject
         let name = displayCourseName(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         return name.isEmpty ? "上课" : name
     }
@@ -57,6 +58,7 @@ extension ClassController {
 
     /// 标题下的副标题：「录音中 32:15」「已暂停 · 已录 32:15」「录音中断 · 已录 32:15」。字幕状态由界面另加
     var recordingSubtitle: String {
+        if session == nil, saveFailure != nil { return "已下课" }
         if recordingStopped { return "录音中断 · 已录 \(recordingClock(elapsedSeconds))" }
         if isPaused { return "已暂停 · 已录 \(recordingClock(elapsedSeconds))" }
         return "录音中 \(recordingClock(elapsedSeconds))"
