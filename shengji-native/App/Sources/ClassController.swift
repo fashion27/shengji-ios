@@ -202,6 +202,10 @@ final class ClassController: ObservableObject {
     @Published var micDenied = false
     @Published var toastMessage = ""
     @Published var movieHintVisible = false
+    /// 下课保存失败的课次（内存暂存，供重试保存）
+    @Published private(set) var unsavedSession: ClassSession?
+    /// 下课保存失败类型（区分仅课次未存 / 音频封存失败）
+    @Published private(set) var saveFailure: SaveFailure?
 
     @Published var elapsedSeconds = 0
     @Published var framesSent = 0
@@ -879,6 +883,9 @@ final class ClassController: ObservableObject {
             await resumeClass()
             return
         }
+        if unsavedSession != nil {
+            retrySave()
+        }
 
         errorText = ""
         micDenied = false
@@ -1214,7 +1221,14 @@ final class ClassController: ObservableObject {
                                                       done: !finalOutline.canFetch, gapped: finalOutline.gapped,
                                                       fixes: finalOutline.fixes)
             }
-            if store.save(s) { savedSession = s }
+            if store.save(s) {
+                savedSession = s
+                unsavedSession = nil
+                saveFailure = nil
+            } else {
+                unsavedSession = s
+                saveFailure = classifySaveFailure(for: s)
+            }
         }
         // 存上了才写“已保存”
         if keptLive {
@@ -1279,6 +1293,36 @@ final class ClassController: ObservableObject {
         } else {
             shareWithStudy(savedSession, mode: mode)
             showToast("已存本机，上传完成前请保持前台")
+        }
+    }
+
+    /// 判断下课保存失败时，音频分段是否全部封存成功且非空（保守：无法确认即视为 .audio）
+    private func classifySaveFailure(for s: ClassSession) -> SaveFailure {
+        guard !s.parts.isEmpty else { return .audio }
+        let fm = FileManager.default
+        for part in s.parts {
+            let url = store.audioURL(sessionId: s.id, fileName: part.file)
+            guard fm.fileExists(atPath: url.path),
+                  let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int,
+                  size > 0 else {
+                return .audio
+            }
+        }
+        return .sessionOnly
+    }
+
+    /// 重试保存内存中暂存的未保存课次（不新建课次、不覆盖已有音频）
+    func retrySave() {
+        guard let s = unsavedSession else { return }
+        if store.save(s) {
+            unsavedSession = nil
+            saveFailure = nil
+            reloadHistory()
+            refreshCourseSuggestions(forceFill: false)
+            showToast("已保存")
+        } else {
+            showToast("还是没能保存，请检查本机空间")
         }
     }
 

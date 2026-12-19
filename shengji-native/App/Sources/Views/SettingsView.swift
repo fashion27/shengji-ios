@@ -42,7 +42,6 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("课表", value: controller.availableCourses.isEmpty ? "未同步" : "\(controller.availableCourses.count) 门课")
                     }
-                    Toggle("上课时用深色", isOn: $ui.darkWhileRecording)
                     StudyPlanButton(controller: controller, study: controller.study)
                     NavigationLink {
                         RecognitionSettingsView(controller: controller)
@@ -51,8 +50,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("上课")
-                } footer: {
-                    Text("录音时整个 App 默认用深色，关掉后跟随系统。")
                 }
 
                 Section {

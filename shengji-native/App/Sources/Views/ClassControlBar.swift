@@ -78,7 +78,7 @@ struct ClassControlBar: View {
 
 /// 主按钮：有没看的点名答案就打开它；否则交给 onAskTapped（正在出答案时它只重新弹出答案）
 @MainActor
-private func mainAction(controller: ClassController, ui: ClassUI) {
+func mainAction(controller: ClassController, ui: ClassUI) {
     if ui.answerUnseen && !controller.isAsking {
         ui.openRollcallAnswer(controller)
     } else {
@@ -103,9 +103,11 @@ struct ClassAccessory: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            content(now: context.date)
-        }
+        ClassBarView(
+            controller: controller,
+            ui: ui,
+            place: placement == .inline ? .tabBarCollapsed : .tabBarShown
+        )
     }
 
     @ViewBuilder

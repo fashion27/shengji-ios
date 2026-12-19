@@ -365,7 +365,9 @@ struct AnswerSheet: View {
             source = "手动"
         }
         return TimelineView(.periodic(from: .now, by: 5)) { ctx in
-            Text("\(source) · \(AnswerText.ago(sheet.at, now: ctx.date))")
+            let isOld = sheet.isHistory || (controller.sheetMovedOn && !sheet.isHistory)
+            let timeText = isOld ? "提问于 \(hourMinute.string(from: sheet.at))" : AnswerText.ago(sheet.at, now: ctx.date)
+            Text("\(source) · \(timeText)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -484,6 +486,8 @@ struct AnswerSheet: View {
     @ViewBuilder
     private func actions(_ sheet: ClassController.ActiveSheet) -> some View {
         if !sheet.isHistory, sheet.kind != .recap, !sheet.isError {
+            let barInput = ClassBarInput(controller: controller, ui: ui, now: Date(), place: .classPage)
+            let canFollow = followupAllowed(phase: barInput.phase, caption: barInput.caption)
             // 生成期间两个按钮都禁用，位置不变，免得答案出来时底栏跳动
             HStack(spacing: 10) {
                 // 老师已换题、改题时不给「重新回答」，免得照旧题又答一遍；切换、重答用顶部提示
@@ -496,7 +500,7 @@ struct AnswerSheet: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .accessibilityHint("按老师最新的话再答一遍")
-                    .disabled(sheet.isStreaming)
+                    .disabled(sheet.isStreaming || !canFollow)
                 }
                 Button {
                     controller.followup()
@@ -505,7 +509,7 @@ struct AnswerSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
-                .disabled(sheet.isStreaming || !controller.canFollowup || controller.isOffline)
+                .disabled(sheet.isStreaming || !controller.canFollowup || controller.isOffline || !canFollow)
             }
             .buttonBorderShape(.capsule)
             .controlSize(.large)

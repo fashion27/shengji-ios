@@ -5,17 +5,12 @@ import SwiftUI
 
 @MainActor
 final class ClassUI: ObservableObject {
-    // MARK: 偏好（即时生效）
-
-    /// 录音期间整个 App 用深色
-    @Published var darkWhileRecording: Bool {
-        didSet { defaults.set(darkWhileRecording, forKey: Keys.dark) }
-    }
-
     // MARK: 上课页
 
-    /// 全屏上课页是否展开；收起后只剩标签栏上方的附属条
+    /// 上课页是否在课堂标签的导航栈里；收起后只剩标签栏上方的附属条
     @Published var showClass = false
+    /// 由新录音条按住下课触发的确认弹窗
+    @Published var confirmEndFromBar = false
     /// 还没看的本节点名答案（含没拿到答案）。附属条和底栏据此显示「看答案」；
     /// 存下整份，被「刚讲了啥」等新答案顶掉后仍能打开
     @Published var unseenRollcall: ClassController.ActiveSheet?
@@ -35,17 +30,9 @@ final class ClassUI: ObservableObject {
     private(set) var holdExpired = false
     private var notifiedEnd: Date?
 
-    private let defaults = UserDefaults.standard
-
-    private enum Keys {
-        static let dark = "ui.darkWhileRecording"
-    }
-
     static let endNotificationID = "class-end"
 
-    init() {
-        darkWhileRecording = defaults.object(forKey: Keys.dark) as? Bool ?? true
-    }
+    init() {}
 
     // MARK: 点名提醒
 

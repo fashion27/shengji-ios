@@ -81,7 +81,6 @@ struct DemoRootView: View {
             .init(id: "demo:4", text: "那请这位同学说一下，缓入缓出在曲线上是什么形状？", fin: true),
         ]
         c.nowTopic = .init(a: 40, b: 45, topic: "关键帧插值与速度曲线", movie: false)
-        ui.darkWhileRecording = true
 
         let demoAnswer = ParsedAnswer(
             question: "缓入缓出在速度曲线上是什么形状？",
