@@ -34,7 +34,7 @@ struct InClassView: View {
                 classroomScreen
             }
         }
-        .toolbar(.hidden, for: .tabBar)
+        .toolbar(sjDiag("tab") ? .automatic : .hidden, for: .tabBar)
         // 下课后录音没存好：不让返回，免得报警一闪就被带走（课次没存上、录音已存好时可以回首页）
         .navigationBarBackButtonHidden(!controller.isInClass && controller.saveFailure == .audio)
         .onChange(of: controller.isPaused) { _, paused in
@@ -62,6 +62,7 @@ struct InClassView: View {
     private var classroomScreen: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
+                if !sjDiag("header") {
                 ClassHeader(
                     controller: controller,
                     subtitle: ui.classEndLabel(for: controller) ?? controller.recordingSubtitle,
@@ -69,6 +70,7 @@ struct InClassView: View {
                     palette: palette,
                     compact: headerCompact
                 )
+                }
 
                 ScrollView {
                     CaptionFlow(captions: controller.captions, isPaused: controller.isPaused,
@@ -78,7 +80,7 @@ struct InClassView: View {
                         .padding(.top, 12)
                     Color.clear.frame(height: 1).id(Self.bottomID)
                 }
-                .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(sjDiag("anchor") ? nil : .bottom)
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onScrollPhaseChange { _, phase in
                     userScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
@@ -115,7 +117,7 @@ struct InClassView: View {
                     StudyVoice.say(line.text)
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    statusLayers
+                    if !sjDiag("status") { statusLayers }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 10) {
@@ -129,7 +131,7 @@ struct InClassView: View {
                             .font(.subheadline.weight(.semibold))
                             .buttonStyle(.glass)
                         }
-                        ClassBarView(
+                        if !sjDiag("bar") { ClassBarView(
                             controller: controller,
                             ui: ui,
                             place: .classPage,
@@ -140,7 +142,7 @@ struct InClassView: View {
                                     proxy.scrollTo(Self.bottomID, anchor: .bottom)
                                 }
                             }
-                        )
+                        ) }
                     }
                 }
             }

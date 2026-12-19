@@ -9,6 +9,10 @@ on:
         description: "只跑这些场景（空格分隔，留空跑全部）"
         required: false
         default: ""
+      flags:
+        description: "诊断开关（空格分隔，每个开关各启动一次 normal 场景）"
+        required: false
+        default: ""
       diagnose:
         description: "截图前记 CPU 并抓 3 秒调用栈"
         required: false
@@ -70,7 +74,12 @@ jobs:
           APP=build/Build/Products/Debug-iphonesimulator/ShengjiVerify.app
           ALL="normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove saveFailedHome saveFailedAudio"
           SCENES="${{ inputs.scenes }}"
-          for s in ${SCENES:-$ALL}; do
+          RUNS="${SCENES:-$ALL}"
+          FLAGS="${{ inputs.flags }}"
+          if [ -n "$FLAGS" ]; then RUNS="$FLAGS"; fi
+          for s in $RUNS; do
+            SCENE="$s"; DIAGFLAG=""
+            if [ -n "$FLAGS" ]; then SCENE=normal; DIAGFLAG="$s"; fi
             # 每个场景重装一次：清掉上一个场景留下的本机数据，截图才稳定
             xcrun simctl terminate "$UDID" app.shengji.verify || true
             xcrun simctl uninstall "$UDID" app.shengji.verify || true
@@ -78,7 +87,7 @@ jobs:
             for p in camera microphone notifications photos-add; do
               xcrun simctl privacy "$UDID" grant "$p" app.shengji.verify || true
             done
-            OUT=$(xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$s")
+            OUT=$(xcrun simctl launch "$UDID" app.shengji.verify -SJDemoScene "$SCENE" -SJDiag "$DIAGFLAG")
             echo "$OUT"
             PID=$(echo "$OUT" | awk '{print $NF}')
             sleep 8
