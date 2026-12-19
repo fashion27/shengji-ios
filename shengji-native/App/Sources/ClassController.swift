@@ -202,9 +202,12 @@ final class ClassController: ObservableObject {
     @Published var micDenied = false
     @Published var toastMessage = ""
     @Published var movieHintVisible = false
-    /// 下课保存失败的课次（内存暂存，供重试保存）
-    @Published private(set) var unsavedSession: ClassSession?
-    /// 下课保存失败类型（区分仅课次未存 / 音频封存失败）
+    /// 下课保存失败的课次（内存暂存，供重试保存）。按课次分开留：上一节没存上、新一节照常开课，
+    /// 新一节存成功或失败都不能冲掉上一节
+    @Published private(set) var unsavedSessions: [ClassSession] = []
+    /// 每节没存上的课次各自的失败类型
+    private var saveFailures: [String: SaveFailure] = [:]
+    /// 最近一节没存上的课次的失败类型（区分仅课次未存 / 音频封存失败）；全部存上后为 nil
     @Published private(set) var saveFailure: SaveFailure?
 
     @Published var elapsedSeconds = 0
@@ -883,7 +886,7 @@ final class ClassController: ObservableObject {
             await resumeClass()
             return
         }
-        if unsavedSession != nil {
+        if !unsavedSessions.isEmpty {
             retrySave()
         }
 
@@ -1223,11 +1226,12 @@ final class ClassController: ObservableObject {
             }
             if store.save(s) {
                 savedSession = s
-                unsavedSession = nil
-                saveFailure = nil
+                forgetUnsaved(s.id)
             } else {
-                unsavedSession = s
-                saveFailure = classifySaveFailure(for: s)
+                unsavedSessions.removeAll { $0.id == s.id }
+                unsavedSessions.append(s)
+                saveFailures[s.id] = classifySaveFailure(for: s)
+                saveFailure = saveFailures[s.id]
             }
         }
         // 存上了才写“已保存”
@@ -1312,18 +1316,39 @@ final class ClassController: ObservableObject {
         return .sessionOnly
     }
 
-    /// 重试保存内存中暂存的未保存课次（不新建课次、不覆盖已有音频）
+    /// 这节已存上：从未存列表里去掉，失败类型跟着换成剩下最近一节的
+    private func forgetUnsaved(_ id: String) {
+        unsavedSessions.removeAll { $0.id == id }
+        saveFailures[id] = nil
+        saveFailure = unsavedSessions.last.flatMap { saveFailures[$0.id] }
+    }
+
+    /// 重试保存内存中暂存的未保存课次，逐节再存一次（不新建课次、不覆盖已有音频）
     func retrySave() {
-        guard let s = unsavedSession else { return }
-        if store.save(s) {
-            unsavedSession = nil
-            saveFailure = nil
+        guard !unsavedSessions.isEmpty else { return }
+        var savedAny = false
+        for s in unsavedSessions where store.save(s) {
+            forgetUnsaved(s.id)
+            savedAny = true
+        }
+        if savedAny {
             reloadHistory()
             refreshCourseSuggestions(forceFill: false)
-            showToast("已保存")
-        } else {
-            showToast("还是没能保存，请检查本机空间")
         }
+        if unsavedSessions.isEmpty {
+            showToast("已保存")
+        } else if unsavedSessions.count == 1 {
+            showToast("还是没能保存，请检查本机空间")
+        } else {
+            showToast("还有 \(unsavedSessions.count) 节没能保存，请检查本机空间")
+        }
+    }
+
+    /// 演示模式截图用：塞一节没存上的课次
+    func demoSaveFailure(_ s: ClassSession, _ failure: SaveFailure) {
+        unsavedSessions = [s]
+        saveFailures = [s.id: failure]
+        saveFailure = failure
     }
 
     func toggleMovieMode(_ on: Bool) {

@@ -127,6 +127,8 @@ final class ClassBarTests: XCTestCase {
         XCTAssertFalse(audio.backEnabled)
         XCTAssertNil(homeSaveBanner(.audio))
         XCTAssertNil(homeSaveBanner(nil))
+        XCTAssertEqual(homeSaveBanner(.sessionOnly, count: 2), "2 节课没能保存 · 重试")
+        XCTAssertNil(homeSaveBanner(.audio, count: 2))
     }
 
     func testResuming() {

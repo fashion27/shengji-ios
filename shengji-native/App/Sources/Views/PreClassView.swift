@@ -33,7 +33,7 @@ struct PreClassView: View {
 
     var body: some View {
         List {
-            if let bannerText = homeSaveBanner(controller.saveFailure) {
+            if let bannerText = homeSaveBanner(controller.saveFailure, count: controller.unsavedSessions.count) {
                 Section {
                     HStack(spacing: 12) {
                         Text(bannerText)

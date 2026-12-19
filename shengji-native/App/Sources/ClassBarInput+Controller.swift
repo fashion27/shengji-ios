@@ -5,7 +5,8 @@ extension ClassBarInput {
     @MainActor
     init(controller: ClassController, ui: ClassUI, now: Date, place: BarPlace) {
         let phase: RecPhase
-        if let failure = controller.saveFailure {
+        // 上一节没存上、新一节已开课：录音条照常显示本节状态，没存上的那节只在首页挂着
+        if let failure = controller.saveFailure, !controller.isInClass {
             phase = .saveFailed(failure)
         } else if controller.recordingStopped {
             phase = .interrupted(reason: nil)

@@ -35,6 +35,8 @@ struct InClassView: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
+        // 下课后录音没存好：不让返回，免得报警一闪就被带走（课次没存上、录音已存好时可以回首页）
+        .navigationBarBackButtonHidden(!controller.isInClass && controller.saveFailure == .audio)
         .onChange(of: controller.isPaused) { _, paused in
             if paused { quiet = false }
         }

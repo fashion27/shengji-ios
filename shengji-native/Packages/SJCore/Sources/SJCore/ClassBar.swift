@@ -150,10 +150,10 @@ public func followupAllowed(phase: RecPhase, caption: CaptionLink) -> Bool {
     phase == .running && caption == .ok
 }
 
-/// 首页底部常驻的那一行（只有 sessionOnly 才有）
-public func homeSaveBanner(_ f: SaveFailure?) -> String? {
+/// 首页底部常驻的那一行（只有 sessionOnly 才有）。count：没存上的课次有几节，两节以上写出节数
+public func homeSaveBanner(_ f: SaveFailure?, count: Int = 1) -> String? {
     if f == .sessionOnly {
-        return "没能保存 · 重试"
+        return count > 1 ? "\(count) 节课没能保存 · 重试" : "没能保存 · 重试"
     }
     return nil
 }

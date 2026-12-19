@@ -59,7 +59,7 @@ jobs:
         run: |
           mkdir -p shots
           APP=build/Build/Products/Debug-iphonesimulator/ShengjiVerify.app
-          for s in normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove; do
+          for s in normal rollcall countdown stopped accessory camera answer answerWait answerUnclear answerEnd answerOffline answerDeep answerFix answerNewQ answerCall answerRetitle answerRetitleLate answerFixAbove saveFailedHome saveFailedAudio; do
             # 每个场景重装一次：清掉上一个场景留下的本机数据，截图才稳定
             xcrun simctl terminate "$UDID" app.shengji.verify || true
             xcrun simctl uninstall "$UDID" app.shengji.verify || true

@@ -74,25 +74,34 @@ public struct OutlineFix: Codable, Equatable {
 
 /// 提纲回来后旧说法还能原样找到（去掉空白标点后，至少 4 个字）：这条更正不算改好（取舍 T01）
 public func outlineStillHasOld(_ outline: String, fix: OutlineFix) -> Bool {
-    let old = Array(PreValidity.compact(fix.old))
+    // 八审 02：old 自身在两个数字之间的分隔符也要做分隔记号，匹配时两边跳过记号
+    // 第 2 轮 R2-02：句号、问号、叹号、空白也算分隔（“600。2分钟”不能压成“6002”）；数字之间的小数点不算
+    let mark: Character = "\u{1}"
+    let oldMarked = fix.old.replacingOccurrences(
+        of: #"(?<=\p{N})(?:\s*[，,、；;｜|。！!？?]\s*|\s+|\.\s+)(?=\p{N})"#, with: "\u{1}", options: .regularExpression)
+    let oldChars = Array(PreValidity.compact(oldMarked))
+    let oldPos = oldChars.indices.filter { oldChars[$0] != mark }
+    let old = oldPos.map { oldChars[$0] }
     guard old.count >= 4 else { return false }
+    let oldHasSep = (0..<old.count - 1).map { oldPos[$0 + 1] != oldPos[$0] + 1 }
     // 数字要整段对上：“0.2”不算在“0.25”里找到，“100”不算在“1000”里
     func digitish(_ c: Character) -> Bool { c.isNumber || c == "." }
     // 六审 02：逐行找，主题、要点之间留一个分隔记号。整份去掉空白后，
     // 行尾的“0.2”会和下一行的“15-20”连成“0.215”，被误当成旧说法已经没了
     // 七审 01：分隔记号只用来判断数字边界，匹配时跳过它。老师原话“宽度600像素，高度400像素”
     // 在提纲里可能写成“宽度600像素；高度400像素”，整句旧说法跨两个要点也要算找到
-    let mark: Character = "\u{1}"
     for row in outline.split(whereSeparator: \.isNewline) {
-        let marked = row.replacingOccurrences(of: #"[｜|；;]"#, with: "\u{1}", options: .regularExpression)
+        let marked = row.replacingOccurrences(of: #"[｜|；;。！!？?]|(?<=\p{N})(?:\s+|\.\s+)(?=\p{N})"#, with: "\u{1}",
+                                              options: .regularExpression)
         let chars = Array(PreValidity.compact(marked))
         let pos = chars.indices.filter { chars[$0] != mark }
         let text = pos.map { chars[$0] }
         guard text.count >= old.count else { continue }
         for start in 0...(text.count - old.count) where Array(text[start..<start + old.count]) == old {
-            // 跳过的分隔记号两边都是数字：“0.2；5个”不能拼成“0.25”
-            let joins = (start..<start + old.count - 1).contains {
-                pos[$0 + 1] != pos[$0] + 1 && digitish(text[$0]) && digitish(text[$0 + 1])
+            // 提纲在两个数字之间有记号、而 old 同一位置没有记号：“0.2；5个”不能拼成“0.25”
+            // 反过来也一样：old 在两个数字之间有分隔、提纲同一位置连着写，“600。2”不能当成“6002”
+            let joins = (0..<old.count - 1).contains { i in
+                (pos[start + i + 1] != pos[start + i] + 1) != oldHasSep[i] && digitish(old[i]) && digitish(old[i + 1])
             }
             if joins { continue }
             let after = pos[start + old.count - 1] + 1, before = pos[start] - 1

@@ -82,8 +82,8 @@ struct RootTabView: View {
         .onChange(of: controller.modal) { _, _ in endTick() }
         .onChange(of: ui.photoBusySince) { _, _ in endTick() }
         .onChange(of: controller.isInClass) { _, inClass in
-            // 下课时答案页还开着：上课页先留着，免得答案页跟着被关掉
-            if !inClass { ui.reset(keepClassView: controller.modal == .answer) }
+            // 下课时答案页还开着、或者没存上：上课页先留着，免得答案页或保存失败的提示跟着被关掉
+            if !inClass { ui.reset(keepClassView: controller.modal == .answer || controller.saveFailure != nil) }
         }
         // 被点名的答案出来了（含没拿到答案）：正在看就算看过；相机或设置开着时先记下，关掉后再弹出。
         // 看旧课问答后换回的本节答案按出题时间认，看过的不再算新答案
@@ -99,7 +99,7 @@ struct RootTabView: View {
         .onChange(of: controller.modal) { old, new in
             if new != nil { dimmer.wake() }
             // 下课后留着的答案页关掉了：收起上课页
-            if new == nil, !controller.isInClass, ui.showClass { ui.showClass = false }
+            if new == nil, !controller.isInClass, controller.saveFailure != .audio, ui.showClass { ui.showClass = false }
             if new == .answer, let sheet = controller.activeSheet, sheet.isNameCall, !sheet.isHistory {
                 markRollcallAnswerSeen(sheet)
             }

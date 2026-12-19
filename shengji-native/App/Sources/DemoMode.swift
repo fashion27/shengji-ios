@@ -42,6 +42,10 @@ enum DemoScene: String, CaseIterable {
     case answerRetitleLate
     /// 答案页：已滑过快答，修正在上方（C）
     case answerFixAbove
+    /// 下课后课次没存上、录音已存好：回到首页，首页挂着“没能保存 · 重试”
+    case saveFailedHome
+    /// 下课后录音也没存好：上课页留着，录音条报警，不能返回
+    case saveFailedAudio
 
     /// 启动参数里的演示场景；没有就是正常启动
     static var fromLaunch: DemoScene? {
@@ -99,6 +103,14 @@ struct DemoRootView: View {
         switch scene {
         case .normal:
             ui.showClass = true
+        case .saveFailedHome, .saveFailedAudio:
+            // 直接摆出下课后保存失败的样子：不调用 endClass，不写本机存储
+            let ended = c.session
+            c.session = nil
+            c.isRunning = false
+            c.audioRunning = false
+            if let ended { c.demoSaveFailure(ended, scene == .saveFailedHome ? .sessionOnly : .audio) }
+            ui.showClass = scene == .saveFailedAudio
         case .rollcall:
             c.nameHits = 1
             c.activeSheet = .init(
