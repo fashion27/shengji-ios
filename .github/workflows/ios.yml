@@ -1,0 +1,67 @@
+name: iOS Unsigned Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: shengji-native
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify resources and run SJCore unit tests
+        run: |
+          for f in finals-plan.js finals-courses.js; do
+            test -s "App/Resources/$f"
+            node --check "App/Resources/$f"
+          done
+          xcodebuild -version
+          swift test --package-path Packages/SJCore
+
+      - name: Run JavaScriptCore smoke checks
+        run: |
+          SMOKE="$RUNNER_TEMP/finals-check"
+          mkdir -p "$SMOKE"
+          cp App/Resources/finals-*.js "$SMOKE/"
+          xcrun swiftc -swift-version 5 -parse-as-library App/Sources/FinalsEngine.swift Checks/FinalsSmoke.swift -o "$SMOKE/check"
+          "$SMOKE/check"
+
+      - name: Generate Xcode project and build unsigned Release app
+        run: |
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -quiet -project ShengjiVerify.xcodeproj -scheme ShengjiVerify \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Verify bundle resources and package unsigned IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/ShengjiVerify.app
+          test -x "$APP/ShengjiVerify"
+          test -f "$APP/zh-Hans.lproj/InfoPlist.strings"
+          for f in finals-plan.js finals-courses.js; do
+            cmp "App/Resources/$f" "$APP/$f"
+          done
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry ShengjiVerify-unsigned.ipa Payload)
+          shasum -a 256 out/ShengjiVerify-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengjiVerify-unsigned-ipa
+          path: shengji-native/out/ShengjiVerify-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
